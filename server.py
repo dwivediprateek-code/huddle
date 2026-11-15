@@ -69,6 +69,17 @@ a{{color:var(--acc)}}
 .chip.ok{{background:#e3f2e9;color:#20623f}} .chip.bad{{background:#fbe4e4;color:#8f2020}} .chip.work{{background:#eef;}}
 .card{{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px;margin:14px 0}}
 .muted{{color:var(--mut)}} small{{color:var(--mut)}}
+.mgrid{{display:grid;grid-template-columns:minmax(320px,1fr) minmax(340px,1.15fr);gap:16px;align-items:start}}
+@media(max-width:940px){{.mgrid{{display:block}} .mright{{max-height:none}}}}
+.mright{{position:sticky;top:12px;max-height:calc(100vh - 88px);overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}}
+audio{{width:100%;margin:0 0 10px}}
+.tline{{padding:6px 8px;border-radius:8px;cursor:pointer}}
+.tline:hover{{background:#f0f2f1}}
+.tline.now{{background:#e8f1ec}}
+.tline.hidden{{display:none}}
+.spk{{cursor:pointer;border-radius:6px;padding:0 4px}}
+.spk:hover{{background:#e3f2e9}}
+mark{{background:#ffe9a8;padding:0 2px;border-radius:3px}}
 table{{width:100%;border-collapse:collapse}} td,th{{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:top}}
 tr.meet td{{cursor:pointer}} tr.meet:hover{{background:#f4f6f5}}
 input[type=search],input[type=text]{{padding:9px 12px;border:1px solid var(--line);border-radius:9px;font-size:15px;width:100%}}
@@ -155,11 +166,16 @@ def page_meeting(mid):
     if not acts:
         act_html = "<p class='muted'>No action items were found.</p>"
 
-    transcript = "".join(
-        f"<p><span class='ts'>{esc(tr.format_ts(l['start']))}</span> "
-        f"<span class='spk'>{esc(l['speaker'])}</span> {esc(l['text'])}</p>" for l in lines)
-    if not transcript and m["transcript_text"]:
-        transcript = f"<pre class='transcript'>{esc(m['transcript_text'])}</pre>"
+    def tline_html(l):
+        spk = esc(l["speaker"])
+        chip = f"<span class='spk' data-speaker=\"{spk}\" title='Click to rename'>{spk}</span> " if spk else ""
+        text = esc(l["text"])
+        return (f"<div class='tline' data-start='{l['start']:.2f}'>"
+                f"<span class='ts'>{esc(tr.format_ts(l['start']))}</span> {chip}"
+                f"<span class='txt' data-raw=\"{text}\">{text}</span></div>")
+    transcript_html = "".join(tline_html(l) for l in lines)
+    if not transcript_html and m["transcript_text"]:
+        transcript_html = f"<pre class='transcript'>{esc(m['transcript_text'])}</pre>"
 
     facts = f"{esc(m['created'][:16])}"
     if m["duration"]:
@@ -169,6 +185,27 @@ def page_meeting(mid):
     if m["speakers"]:
         facts += f" · {m['speakers']} speakers"
     topics_html = " ".join(f"<span class='badge'>{esc(t)}</span>" for t in topics)
+    can_play = WATCHER.recording_path(mid) is not None
+
+    left = f"""
+<div class="card"><h3 style="margin-top:0">Summary</h3><p>{esc(m['summary']) or '<span class=muted>Not ready yet.</span>'}</p>
+{('<h3>Decisions</h3><ul>' + ''.join(f'<li>{esc(d)}</li>' for d in decisions) + '</ul>') if decisions else ''}
+{('<h3>Open questions</h3><ul>' + ''.join(f'<li>{esc(d)}</li>' for d in questions) + '</ul>') if questions else ''}</div>
+<div class="card"><h3 style="margin-top:0">Action items</h3>{act_html}</div>
+<div class="card"><h3 style="margin-top:0">What happened</h3><small>{'<br>'.join(esc(e['created'][11:16]) + ' ' + esc(e['text']) for e in events) or '—'}</small></div>"""
+
+    player = (f"<audio id='player' controls preload='metadata' src='/recording/{mid}'></audio>"
+              if can_play else
+              "<p class='muted'>The recording is not archived yet, so playback is off.</p>")
+    search_html = (f"<div class='row'><input id='tq' type='search' placeholder='Search this transcript…'>"
+                   f"<span id='tcount' class='muted' style='white-space:nowrap'></span></div>"
+                   if lines else "")
+    right = f"""
+<div class="mright" data-meeting="{mid}">
+{player}
+{search_html}
+<div id="tlines">{transcript_html or "<p class='muted'>Transcript not ready yet.</p>"}</div>
+</div>"""
 
     body = f"""
 <div class="row" style="justify-content:space-between">
@@ -177,21 +214,9 @@ def page_meeting(mid):
 <form method="post" action="/meeting/{mid}/rerun"><button>Rerun</button></form>
 <form method="post" action="/meeting/{mid}/delete" onsubmit="return confirm('Delete this meeting?')"><button>Delete</button></form>
 </div></div>
-<p class="muted">{facts} · {status_chip(m)} {topics_html}</p>
-{('<div class="notice">' + esc(m['error']) + '</div>') if m['error'] else ''}
-<div class="card"><h3 style="margin-top:0">Summary</h3><p>{esc(m['summary']) or '<span class=muted>Not ready yet.</span>'}</p>
-{('<h3>Decisions</h3><ul>' + ''.join(f'<li>{esc(d)}</li>' for d in decisions) + '</ul>') if decisions else ''}
-{('<h3>Open questions</h3><ul>' + ''.join(f'<li>{esc(d)}</li>' for d in questions) + '</ul>') if questions else ''}</div>
-<div class="card"><h3 style="margin-top:0">Action items</h3>{act_html}</div>
-<div class="card"><h3 style="margin-top:0">Transcript</h3>{transcript or "<p class=muted>Not ready yet.</p>"}</div>
-<div class="card"><h3 style="margin-top:0">What happened</h3><small>{'<br>'.join(esc(e['created'][11:16]) + ' ' + esc(e['text']) for e in events) or '—'}</small></div>
-<script>
-document.querySelectorAll("input[data-act]").forEach(function(box){{
-  box.addEventListener("change", function(){{
-    fetch("/action/" + box.dataset.act + "/toggle", {{method:"POST"}}).then(function(){{ location.reload(); }});
-  }});
-}});
-</script>"""
+<p class="muted">{facts} · {status_chip(m)} {topics_html}
+{('<span class="badge" style="color:#8f2020">' + esc(m['error']) + '</span>') if m['error'] else ''}</p>
+<div class="mgrid">{left}{right}</div>"""
     return layout(body, nav="home")
 
 
@@ -212,6 +237,104 @@ def page_settings():
     body = f"<div class='card'>" + "<br>".join(lines) + "</div>" + (
         f"<h2>Failed meetings</h2><table>{err_html}</table>" if errs else "")
     return layout(body, nav="settings")
+
+
+JS_APP = r"""
+(function () {
+  var mid = null;
+  var host = document.querySelector('[data-meeting]');
+  if (host) mid = host.getAttribute('data-meeting');
+
+  // ---- action item checkboxes ----
+  document.querySelectorAll('input[data-act]').forEach(function (box) {
+    box.addEventListener('change', function () {
+      fetch('/action/' + box.getAttribute('data-act') + '/toggle', { method: 'POST' })
+        .then(function () { location.reload(); });
+    });
+  });
+
+  // ---- transcript player ----
+  var player = document.getElementById('player');
+  var lines = Array.prototype.slice.call(document.querySelectorAll('.tline'));
+
+  function setCurrent(line) {
+    lines.forEach(function (l) { l.classList.remove('now'); });
+    if (line) {
+      line.classList.add('now');
+      line.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  lines.forEach(function (line) {
+    line.addEventListener('click', function (e) {
+      if (e.target.classList.contains('spk')) return;
+      var t = parseFloat(line.getAttribute('data-start'));
+      if (player && isFinite(t)) { player.currentTime = t; player.play(); }
+      setCurrent(line);
+    });
+  });
+
+  if (player && lines.length) {
+    var cur = null;
+    player.addEventListener('timeupdate', function () {
+      var t = player.currentTime, best = null;
+      for (var i = 0; i < lines.length; i++) {
+        if (parseFloat(lines[i].getAttribute('data-start')) <= t + 0.35) best = lines[i];
+        else break;
+      }
+      if (best !== cur) { cur = best; setCurrent(best); }
+    });
+  }
+
+  // ---- rename speakers ----
+  document.querySelectorAll('.spk[data-speaker]').forEach(function (chip) {
+    chip.addEventListener('click', function () {
+      var name = prompt('Name this speaker:', chip.getAttribute('data-speaker'));
+      if (!name) return;
+      fetch('/meeting/' + mid + '/rename', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'speaker=' + encodeURIComponent(chip.getAttribute('data-speaker')) +
+              '&name=' + encodeURIComponent(name)
+      }).then(function () { location.reload(); });
+    });
+  });
+
+  // ---- search inside the transcript ----
+  var box = document.getElementById('tq');
+  var out = document.getElementById('tcount');
+  if (box) {
+    function esc(s) {
+      return s.replace(/[&<>"]/g, function (c) {
+        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+      });
+    }
+    box.addEventListener('input', function () {
+      var q = box.value.trim().toLowerCase();
+      var n = 0;
+      lines.forEach(function (line) {
+        var txt = line.querySelector('.txt');
+        if (!txt) return;
+        var raw = txt.getAttribute('data-raw');
+        var hit = q && raw.toLowerCase().indexOf(q) >= 0;
+        line.classList.toggle('hidden', !!q && !hit);
+        if (hit) {
+          n++;
+          var re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+          txt.innerHTML = esc(raw).replace(re, function (mm) { return '<mark>' + mm + '</mark>'; });
+        } else {
+          txt.textContent = raw;
+        }
+      });
+      out.textContent = q ? (n + ' line' + (n === 1 ? '' : 's')) : '';
+    });
+  }
+})();
+"""
+
+
+def page_appjs():
+    return JS_APP, "text/javascript; charset=utf-8"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -237,6 +360,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(page_home(qs))
             if path == "/settings":
                 return self._send(page_settings())
+            if path == "/app.js":
+                js, ctype = page_appjs()
+                return self._send(js, ctype=ctype)
+            if path.startswith("/recording/"):
+                return self._serve_recording(int(path.split("/")[2]))
             if path.startswith("/meeting/"):
                 mid = int(path.split("/")[2])
                 return self._send(page_meeting(mid))
@@ -246,6 +374,41 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             log.exception("request failed: %s", path)
             return self._send(layout(f"<div class='card'>Something broke: {esc(exc)}</div>"), code=500)
+
+    def _serve_recording(self, mid):
+        """Stream the archived recording with HTTP Range so seeking works."""
+        path = WATCHER.recording_path(mid)
+        if not path:
+            return self._send(layout("<div class='card'>No recording is archived for this meeting yet.</div>"), code=404)
+        size = os.path.getsize(path)
+        ctype = "audio/mpeg" if path.endswith((".mp3", ".m4a", ".aac", ".opus")) else "audio/wav" if path.endswith(".wav") else "video/mp4"
+        start, end, code = 0, size - 1, 200
+        rng = self.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            try:
+                a, b = rng[6:].split("-")
+                start = int(a) if a else 0
+                end = int(b) if b else size - 1
+                code = 206
+            except ValueError:
+                start, end, code = 0, size - 1, 200
+        length = end - start + 1
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        with open(path, "rb") as f:
+            f.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = f.read(min(262144, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
 
     def _read_post(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -263,6 +426,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send("ok", ctype="text/plain")
             if len(parts) == 3 and parts[0] == "meeting":
                 mid = int(parts[1])
+                if parts[2] == "rename":
+                    form = self._read_post()
+                    speaker = (form.get("speaker") or [""])[0]
+                    name = (form.get("name") or [""])[0].strip()
+                    if speaker and name:
+                        store.run("update transcript_lines set speaker=? where meeting_id=? and speaker=?",
+                                  (name, mid, speaker))
+                        WATCHER.rewrite_markdown(mid)
+                    self.send_response(303)
+                    self.send_header("Location", f"/meeting/{mid}")
+                    self.end_headers()
+                    return
                 if parts[2] == "rerun":
                     threading.Thread(target=WATCHER.reprocess, args=(mid,),
                                      name="huddle-rerun", daemon=True).start()

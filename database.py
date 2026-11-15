@@ -41,7 +41,8 @@ create table if not exists meetings (
   detail text not null default '',
   error text not null default '',
   transcript_text text not null default '',
-  raw_llm text not null default ''
+  raw_llm text not null default '',
+  archive text not null default ''
 );
 create table if not exists action_items (
   id integer primary key,
@@ -76,6 +77,10 @@ create index if not exists events_meeting on events(meeting_id, id);
 def init():
     conn = db()
     conn.executescript(SCHEMA)
+    # Migrations for databases created before a column existed.
+    cols = [r[1] for r in conn.execute("pragma table_info(meetings)")]
+    if "archive" not in cols:
+        conn.execute("alter table meetings add column archive text not null default ''")
     conn.commit()
 
 

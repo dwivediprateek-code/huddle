@@ -146,7 +146,9 @@ class Watcher:
         store.run("update meetings set folder=? where id=?", (folder, meeting_id))
         self.write_markdown(meeting_id, result)
         if os.path.dirname(path) not in (self.archive_dir,):
-            shutil.move(path, os.path.join(self.archive_dir, self.unique(self.archive_dir, name)))
+            path = shutil.move(path, os.path.join(self.archive_dir, self.unique(self.archive_dir, name)))
+        store.run("update meetings set archive=? where id=?",
+                  (os.path.basename(path), meeting_id))
         shutil.rmtree(work, ignore_errors=True)
         store.log_event(meeting_id, "Done")
 
@@ -192,6 +194,15 @@ class Watcher:
         m = store.one("select * from meetings where id=?", (meeting_id,))
         if not m or m["status"] != "done":
             return
+        import transcribe as tr
+        lines = store.all_rows(
+            "select start, end, speaker, text from transcript_lines where meeting_id=? order by position",
+            (meeting_id,))
+        if lines:
+            text = tr.transcript_text([{"start": l["start"], "end": l["end"],
+                                        "speaker": l["speaker"], "text": l["text"]} for l in lines])
+            store.run("update meetings set transcript_text=? where id=?", (text, meeting_id))
+            m["transcript_text"] = text
         result = {"title": m["title"], "summary": m["summary"],
                   "decisions": json.loads(m["decisions"]), "open_questions": json.loads(m["open_questions"]),
                   "topics": json.loads(m["topics"]), "transcript_text": m["transcript_text"]}
@@ -259,6 +270,20 @@ class Watcher:
             store.log_event(meeting_id, "Re-summary done")
         except Exception as exc:  # noqa: BLE001
             store.set_status(meeting_id, "error", "", str(exc))
+
+    def recording_path(self, meeting_id):
+        """The archived recording for a meeting, or None."""
+        m = store.one("select source_name, archive from meetings where id=?", (meeting_id,))
+        if not m:
+            return None
+        if m["archive"]:
+            cand = os.path.join(self.archive_dir, m["archive"])
+            if os.path.isfile(cand):
+                return cand
+        stem, ext = os.path.splitext(m["source_name"])
+        cands = sorted(g for g in os.listdir(self.archive_dir)
+                       if g.startswith(stem) and g.endswith(ext)) if os.path.isdir(self.archive_dir) else []
+        return os.path.join(self.archive_dir, cands[0]) if cands else None
 
     @staticmethod
     def slug(text):
