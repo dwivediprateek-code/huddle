@@ -80,6 +80,10 @@ audio{{width:100%;margin:0 0 10px}}
 .spk{{cursor:pointer;border-radius:6px;padding:0 4px}}
 .spk:hover{{background:#e3f2e9}}
 mark{{background:#ffe9a8;padding:0 2px;border-radius:3px}}
+.owner{{cursor:pointer;border-radius:6px;padding:0 4px}}
+.owner:hover{{background:#e3f2e9}}
+li.overdue{{color:#8f2020;font-weight:600}}
+li.overdue .badge{{font-weight:400}}
 table{{width:100%;border-collapse:collapse}} td,th{{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:top}}
 tr.meet td{{cursor:pointer}} tr.meet:hover{{background:#f4f6f5}}
 input[type=search],input[type=text]{{padding:9px 12px;border:1px solid var(--line);border-radius:9px;font-size:15px;width:100%}}
@@ -98,12 +102,12 @@ h2{{font-size:16px;margin:22px 0 8px}} h3{{margin:16px 0 4px;font-size:15px}}
 @media(max-width:600px){{main{{padding:14px 10px 50px}}}}
 </style></head><body>
 <header><h1>Huddle<span>.</span></h1>
-<nav><a href="/" class="{nav_home}">Meetings</a><a href="/search" class="{nav_search}">Search</a><a href="/settings" class="{nav_settings}">Settings</a></nav></header>
+<nav><a href="/" class="{nav_home}">Meetings</a><a href="/tasks" class="{nav_tasks}">Tasks</a><a href="/search" class="{nav_search}">Search</a><a href="/settings" class="{nav_settings}">Settings</a></nav></header>
 <main>{body}</main></body></html>"""
 
 
 def layout(body, nav="home"):
-    return PAGE.format(body=body, **{f"nav_{k}": ("on" if k == nav else "") for k in ("home", "search", "settings")})
+    return PAGE.format(body=body, **{f"nav_{k}": ("on" if k == nav else "") for k in ("home", "tasks", "search", "settings")})
 
 
 def page_home(qs):
@@ -220,6 +224,38 @@ def page_meeting(mid):
     return layout(body, nav="home")
 
 
+def page_tasks():
+    actions = store.open_actions()
+    owners, done_rows = {}, []
+    for a in actions:
+        (done_rows if a["done"] else owners.setdefault(a["owner"] or "(no owner)", [])).append(a)
+    secs = []
+    for owner in sorted(owners, key=lambda o: (o == "(no owner)", o.lower())):
+        items = sorted(owners[owner], key=lambda a: (not a["overdue"], a["due"] or "9999-99-99"))
+        lis = "".join(
+            f"<li class=\"{'overdue' if a['overdue'] else ''}\">"
+            f"<input type='checkbox' data-act='{a['id']}'> <span>{esc(a['task'])}"
+            + (f" <span class='badge'>due {esc(a['due'])}</span>" if a["due"] else "")
+            + f" — <a href=\"/meeting/{a['meeting_id']}\">{esc(a['title']) or esc(a['source_name'])}</a></span></li>"
+            for a in items)
+        secs.append(f"<div class='card'><h3 style='margin-top:0'>"
+                    f"<span class='owner' data-owner=\"{esc(owner)}\" title='Click to rename'>{esc(owner)}</span> "
+                    f"<span class='badge'>{len(items)} open</span></h3><ul class='acts'>{lis}</ul></div>")
+    if not secs:
+        secs.append("<div class='card'><span class='muted'>Nothing open. Drop a recording in the Inbox to find some.</span></div>")
+    done_html = ("<div class='card'><h3 style='margin-top:0'>Done recently</h3><ul class='acts'>"
+                 + "".join(
+                     f"<li><input type='checkbox' data-act='{a['id']}' checked> <span class='done'>{esc(a['task'])}</span>"
+                     f" — <a href=\"/meeting/{a['meeting_id']}\">{esc(a['title']) or esc(a['source_name'])}</a></li>"
+                     for a in done_rows[-50:]) + "</ul></div>" if done_rows else "")
+    body = (f"<div class='row' style='justify-content:space-between'><h2 style='margin:4px 0'>Tasks</h2>"
+            f"<form method='post' action='/digest'><button>Write this week's digest</button></form></div>"
+            f"<p class='muted'>Every open action item across all meetings, grouped by owner. "
+            f"Click a name to rename the person everywhere.</p>"
+            + "".join(secs) + done_html)
+    return layout(body, nav="tasks")
+
+
 def page_settings():
     watch_ok = os.path.isdir(WATCHER.watch_dir)
     out_ok = os.path.isdir(os.path.join(WATCHER.out_dir, "Meetings"))
@@ -300,6 +336,20 @@ JS_APP = r"""
     });
   });
 
+  // ---- rename owners (tasks page) ----
+  document.querySelectorAll('.owner[data-owner]').forEach(function (chip) {
+    chip.addEventListener('click', function () {
+      var name = prompt('Rename this person everywhere:', chip.getAttribute('data-owner'));
+      if (!name) return;
+      fetch('/person/rename', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'old=' + encodeURIComponent(chip.getAttribute('data-owner')) +
+              '&new=' + encodeURIComponent(name)
+      }).then(function () { location.reload(); });
+    });
+  });
+
   // ---- search inside the transcript ----
   var box = document.getElementById('tq');
   var out = document.getElementById('tcount');
@@ -358,6 +408,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(page_home(qs))
             if path == "/search":
                 return self._send(page_home(qs))
+            if path == "/tasks":
+                return self._send(page_tasks())
             if path == "/settings":
                 return self._send(page_settings())
             if path == "/app.js":
@@ -418,6 +470,20 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         parts = path.strip("/").split("/")
         try:
+            if path == "/digest":
+                written = WATCHER.write_digest(force=True)
+                log.info("digest written: %s", written)
+                self.send_response(303)
+                self.send_header("Location", "/tasks")
+                self.end_headers()
+                return
+            if path == "/person" and len(parts) >= 2 and parts[1] == "rename":
+                form = self._read_post()
+                store.rename_person((form.get("old") or [""])[0], (form.get("new") or [""])[0])
+                self.send_response(303)
+                self.send_header("Location", "/tasks")
+                self.end_headers()
+                return
             if len(parts) == 3 and parts[1] == "action" and parts[2] == "toggle" and parts[0].isdigit():
                 store.run("update action_items set done = 1 - done where id=?", (int(parts[0]),))
                 meeting_id = store.one("select meeting_id from action_items where id=?", (int(parts[0]),))

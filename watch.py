@@ -40,6 +40,60 @@ class Watcher:
         self.ensure_folders()
         self.thread = threading.Thread(target=self._loop, name="huddle-watch", daemon=True)
         self.thread.start()
+        self.digest_thread = threading.Thread(target=self._digest_loop, name="huddle-digest", daemon=True)
+        self.digest_thread.start()
+
+    def _digest_loop(self):
+        """Write the weekly digest on Monday mornings (checked hourly)."""
+        while True:
+            try:
+                if time.localtime().tm_wday == 0 and time.localtime().tm_hour >= 6:
+                    self.write_digest()
+            except Exception as exc:  # noqa: BLE001
+                log.exception("digest: %s", exc)
+            time.sleep(3600)
+
+    def write_digest(self, force=False):
+        """digest-<date>.md in the pCloud folder: open items, last week's meetings and decisions."""
+        import json as _json
+        import datetime
+        today = datetime.date.today()
+        path = os.path.join(self.out_dir, f"digest-{today.isoformat()}.md")
+        if os.path.exists(path) and not force:
+            return path
+        week_ago = (today - datetime.timedelta(days=7)).strftime("%Y-%m-%d %H:%M")
+        meetings = store.all_rows(
+            "select * from meetings where status='done' and created >= ? order by id desc", (week_ago,))
+        actions = store.open_actions()
+        out = [f"# Huddle digest — week of {today.isoformat()}\n"]
+        out.append(f"## Meetings held ({len(meetings)})\n")
+        for m in meetings:
+            out.append(f"- **{m['title'] or m['source_name']}** ({m['created'][:16]}) — {(m['summary'] or '').strip()}")
+        out.append("\n## Open action items\n")
+        by_owner = {}
+        for a in actions:
+            if a["done"]:
+                continue
+            by_owner.setdefault(a["owner"] or "(no owner)", []).append(a)
+        if not by_owner:
+            out.append("(none)\n")
+        for owner in sorted(by_owner):
+            out.append(f"### {owner}")
+            for a in by_owner[owner]:
+                when = f" *(due {a['due']})*" if a["due"] else ""
+                out.append(f"- [ ] {a['task']}{when} — from [{a['title'] or a['source_name']}](Meetings/{a['folder']}/summary.md)")
+        out.append("\n## Decisions from last week\n")
+        n = 0
+        for m in meetings:
+            for d in _json.loads(m["decisions"]):
+                out.append(f"- {d} — *{m['title'] or m['source_name']}*")
+                n += 1
+        if not n:
+            out.append("(none)\n")
+        with open(path, "w") as f:
+            f.write("\n".join(out) + "\n")
+        log.info("digest written: %s", path)
+        return path
 
     def _loop(self):
         while True:
@@ -135,7 +189,9 @@ class Watcher:
 
         store.set_status(meeting_id, "working", "Summarizing")
         store.log_event(meeting_id, f"Asking {self.llm_model} for the summary")
-        result = summarize.summarize(text, self.llm_model)
+        result = summarize.summarize(text, self.llm_model, known_people=store.known_people())
+        for item in result.get("action_items") or []:
+            item["owner"] = store.canonical_owner(item.get("owner"))
         result.update(duration=duration, language=language, speaker_count=max(speaker_count, 0),
                       transcript_text=text)
 
@@ -258,7 +314,10 @@ class Watcher:
             store.set_status(meeting_id, "working", "Summarizing")
             store.log_event(meeting_id, f"Re-running the summary with {self.llm_model}")
         try:
-            result = summarize.summarize(m["transcript_text"], self.llm_model)
+            result = summarize.summarize(m["transcript_text"], self.llm_model,
+                                         known_people=store.known_people())
+            for item in result.get("action_items") or []:
+                item["owner"] = store.canonical_owner(item.get("owner"))
             result.update(duration=m["duration"], language=m["language"],
                           speaker_count=m["speakers"], transcript_text=m["transcript_text"])
             lines = [{"start": l["start"], "end": l["end"], "speaker": l["speaker"], "text": l["text"]}

@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 
 _LOCAL = threading.local()
 
@@ -67,6 +68,10 @@ create table if not exists events (
   meeting_id integer not null references meetings(id) on delete cascade,
   created text not null,
   text text not null
+);
+create table if not exists people (
+  id integer primary key,
+  name text not null unique
 );
 create index if not exists transcript_meeting on transcript_lines(meeting_id, position);
 create index if not exists action_meeting on action_items(meeting_id, position);
@@ -140,6 +145,44 @@ def save_result(meeting_id, result, lines):
             (meeting_id, i, line.get("start") or 0, line.get("end") or 0,
              line.get("speaker") or "", line.get("text") or ""))
     conn.commit()
+
+
+def known_people():
+    return [r["name"] for r in all_rows("select name from people order by name")]
+
+
+def canonical_owner(name):
+    """Match an owner to a known person case-insensitively; register new people."""
+    name = (name or "").strip()
+    if not name:
+        return ""
+    for p in known_people():
+        if p.lower() == name.lower():
+            return p
+    run("insert or ignore into people (name) values (?)", (name,))
+    return name
+
+
+def rename_person(old, new):
+    new = (new or "").strip()
+    if not old or not new:
+        return False
+    run("update action_items set owner=? where lower(owner)=lower(?)", (new, old))
+    run("delete from people where lower(name)=lower(?)", (new,))
+    run("update people set name=? where lower(name)=lower(?)", (new, old))
+    return True
+
+
+def open_actions():
+    """Every action item with its meeting, open first, overdue first."""
+    rows = all_rows(
+        "select a.*, m.title, m.created, m.status mstatus, m.folder"
+        " from action_items a join meetings m on m.id=a.meeting_id"
+        " where m.status='done' order by a.done asc, a.owner, a.due, m.id desc")
+    today = time.strftime("%Y-%m-%d")
+    for r in rows:
+        r["overdue"] = bool(r["due"] and r["due"] < today and not r["done"])
+    return rows
 
 
 def search(q):

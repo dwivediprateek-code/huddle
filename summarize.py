@@ -10,13 +10,14 @@ log = logging.getLogger("huddle")
 OLLAMA_URL = os.environ.get("HUDDLE_OLLAMA_URL", "http://127.0.0.1:11434")
 CHUNK_CHARS = 6000  # ~1.5k tokens per chunk, well inside a 12b model's context
 
-PROMPT = """You are a meeting note taker. Read this part of a meeting transcript and answer in JSON only, no markdown fences, with these keys:
+PROMPT = """You are a meticulous meeting note taker. Read this part of a meeting transcript and answer in JSON only, no markdown fences, with these keys:
 title: a short meeting title (5 words or fewer), or null if this is only a fragment
 summary: 2-4 sentences on what was discussed and decided
 decisions: list of strings, decisions that were made
-action_items: list of objects with keys "task", "owner" (a name or empty), "due" (a date as YYYY-MM-DD or empty)
+action_items: list of objects with keys "task" (a concrete verb-first task, not "someone should…"), "owner" (a person's name or role; use the exact names from the known-people list when the speaker matches), "due" (a date as YYYY-MM-DD, or empty)
 open_questions: list of strings, questions left unanswered or follow-ups raised
 topics: up to 6 short topic tags
+Known people (use these exact spellings for owners): {people}
 Transcript part:
 {body}"""
 
@@ -110,15 +111,16 @@ def normalize(data):
     return out
 
 
-def summarize(transcript, model):
+def summarize(transcript, model, known_people=None):
     """Map-reduce over transcript chunks. Raises on Ollama being unreachable."""
     text = transcript.strip()
     if not text:
         raise RuntimeError("transcript is empty; nothing to summarize")
+    people_line = ", ".join(known_people or []) or "(none yet)"
     chunks = [text[i:i + CHUNK_CHARS] for i in range(0, len(text), CHUNK_CHARS)] or [text]
     partials = []
     for i, chunk in enumerate(chunks):
-        prompt = PROMPT.format(body=chunk)
+        prompt = PROMPT.format(body=chunk, people=people_line)
         data = None
         for attempt in (1, 2):  # one retry, then skip this chunk and keep going
             try:
