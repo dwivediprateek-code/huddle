@@ -1,0 +1,12 @@
+[Unit]
+Description=Huddle meeting transcriber
+After=network.target
+
+[Service]
+ExecStart=%h/prateekdwivedi/huddle/.venv/bin/python3 %h/prateekdwivedi/huddle/server.py
+WorkingDirectory=%h/prateekdwivedi/huddle
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

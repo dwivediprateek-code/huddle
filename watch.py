@@ -1,0 +1,260 @@
+"""Folder watcher and job runner: Inbox -> pipeline -> markdown in pCloud."""
+import json
+import logging
+import os
+import shutil
+import threading
+import time
+import urllib.parse
+
+import database as store
+import summarize
+import transcribe
+
+log = logging.getLogger("huddle")
+
+STABLE_MS = 5000
+POLL_S = 10
+IGNORE_SUFFIX = (".part", ".partial", ".tmp", "~", ".crdownload", ".partialfile")
+IGNORE_PREFIX = (".", "._")
+
+
+class Watcher:
+    def __init__(self, watch_dir, out_dir, whisper_model, llm_model):
+        self.watch_dir = os.path.expanduser(watch_dir)
+        self.out_dir = os.path.expanduser(out_dir)
+        self.meetings_dir = os.path.join(self.out_dir, "Meetings")
+        self.errors_dir = os.path.join(self.out_dir, "Errors")
+        self.archive_dir = os.path.join(self.out_dir, "Archive")
+        self.work_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "media", "work")
+        self.whisper_model = whisper_model
+        self.llm_model = llm_model
+        self.lock = threading.Lock()   # one meeting at a time: whisper and Ollama share the box
+        self.thread = None
+
+    def ensure_folders(self):
+        for d in (self.watch_dir, self.meetings_dir, self.errors_dir, self.archive_dir, self.work_dir):
+            os.makedirs(d, exist_ok=True)
+
+    def start(self):
+        self.ensure_folders()
+        self.thread = threading.Thread(target=self._loop, name="huddle-watch", daemon=True)
+        self.thread.start()
+
+    def _loop(self):
+        while True:
+            try:
+                self.ingest()
+            except Exception as exc:  # noqa: BLE001
+                log.exception("watch loop: %s", exc)
+            time.sleep(POLL_S)
+
+    def _stable(self, path):
+        try:
+            size1 = os.path.getsize(path)
+        except OSError:
+            return False
+        time.sleep(STABLE_MS / 1000)
+        try:
+            return os.path.getsize(path) == size1
+        except OSError:
+            return False
+
+    def ingest(self):
+        try:
+            names = sorted(os.listdir(self.watch_dir))
+        except OSError:
+            return
+        for name in names:
+            if name.startswith(IGNORE_PREFIX) or name.endswith(IGNORE_SUFFIX):
+                continue
+            if not transcribe.is_audio(name):
+                continue
+            path = os.path.join(self.watch_dir, name)
+            if not os.path.isfile(path) or not self._stable(path):
+                continue
+            if not self.lock.acquire(blocking=False):
+                break  # a meeting is running; catch this file on a later pass
+            try:
+                # Claim the file by moving it out of the Inbox right away so the
+                # next poll never sees it twice.
+                staging = os.path.join(self.work_dir, "staging")
+                os.makedirs(staging, exist_ok=True)
+                claimed = os.path.join(staging, self.unique(staging, name))
+                shutil.move(path, claimed)
+                self.process(claimed)
+            finally:
+                self.lock.release()
+
+    # ---- the pipeline ----
+
+    def process(self, path):
+        name = os.path.basename(path)
+        log.info("processing %s", name)
+        meeting_id = store.create_meeting(folder=self.folder_for(name), source_name=name,
+                                          status="working", detail="Converting audio")
+        store.log_event(meeting_id, f"Picked up {name}")
+        try:
+            self._run(meeting_id, path, name)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("failed: %s", name)
+            store.set_status(meeting_id, "error", "", f"{type(exc).__name__}: {exc}")
+            store.log_event(meeting_id, f"Failed: {exc}")
+            self._to_errors(path, name, str(exc))
+
+    def _run(self, meeting_id, path, name):
+        stem = self.slug(name)
+        work = os.path.join(self.work_dir, f"{meeting_id}-{stem}")
+        store.set_status(meeting_id, "working", "Converting audio")
+        store.log_event(meeting_id, "Converting to 16 kHz mono WAV")
+        wav, duration = transcribe.convert(path, work)
+
+        store.set_status(meeting_id, "working", "Transcribing")
+        store.log_event(meeting_id, f"Transcribing with whisper {self.whisper_model}")
+        segments, language = transcribe.transcribe(wav, self.whisper_model)
+
+        store.set_status(meeting_id, "working", "Labeling speakers")
+        if os.environ.get("HF_TOKEN"):
+            store.log_event(meeting_id, "Labeling speakers with pyannote")
+            segments, speaker_count = transcribe.label_speakers(wav, segments)
+            if speaker_count:
+                store.log_event(meeting_id, f"Found {speaker_count} speakers")
+            else:
+                store.log_event(meeting_id, "Speaker labeling skipped; transcript kept as-is")
+                speaker_count = 0
+        else:
+            speaker_count = 0
+            store.log_event(meeting_id, "No HF_TOKEN set; transcript has no speaker labels")
+
+        text = transcribe.transcript_text(segments)
+        if not text:
+            raise RuntimeError("no speech found in the recording")
+
+        store.set_status(meeting_id, "working", "Summarizing")
+        store.log_event(meeting_id, f"Asking {self.llm_model} for the summary")
+        result = summarize.summarize(text, self.llm_model)
+        result.update(duration=duration, language=language, speaker_count=max(speaker_count, 0),
+                      transcript_text=text)
+
+        store.save_result(meeting_id, result, segments)
+        store.log_event(meeting_id, f"Saved {len(result.get('action_items') or [])} action items")
+
+        folder = self.meeting_folder(meeting_id, result.get("title") or stem)
+        store.run("update meetings set folder=? where id=?", (folder, meeting_id))
+        self.write_markdown(meeting_id, result)
+        shutil.move(path, os.path.join(self.archive_dir, self.unique(self.archive_dir, name)))
+        shutil.rmtree(work, ignore_errors=True)
+        store.log_event(meeting_id, "Done")
+
+    def folder_for(self, name):
+        return self.slug(name)
+
+    def meeting_folder(self, meeting_id, title):
+        base = self.slug(f"{meeting_id}-{title}")
+        path = os.path.join(self.meetings_dir, base)
+        os.makedirs(path, exist_ok=True)
+        return base
+
+    def write_markdown(self, meeting_id, result):
+        folder = store.one("select folder from meetings where id=?", (meeting_id,))["folder"]
+        path = os.path.join(self.meetings_dir, folder)
+        os.makedirs(path, exist_ok=True)
+        actions = store.all_rows(
+            "select * from action_items where meeting_id=? order by position", (meeting_id,))
+        with open(os.path.join(path, "summary.md"), "w") as f:
+            f.write(f"# {result.get('title') or 'Meeting'}\n\n{result.get('summary') or ''}\n\n")
+            f.write("## Decisions\n")
+            f.write("\n".join(f"- {d}" for d in result.get("decisions") or []) or "- (none)\n")
+            f.write("\n\n## Open questions\n")
+            f.write("\n".join(f"- {d}" for d in result.get("open_questions") or []) or "- (none)\n")
+            topics = result.get("topics") or []
+            if topics:
+                f.write("\n\nTopics: " + ", ".join(topics) + "\n")
+        with open(os.path.join(path, "actions.md"), "w") as f:
+            f.write("# Action items\n\n")
+            for a in actions:
+                bits = [a["task"]]
+                if a["owner"]:
+                    bits.append(f"— {a['owner']}")
+                if a["due"]:
+                    bits.append(f"(due {a['due']})")
+                f.write(f"- [ ] {' '.join(bits)}\n")
+            if not actions:
+                f.write("(none)\n")
+        with open(os.path.join(path, "transcript.md"), "w") as f:
+            f.write((result.get("transcript_text") or "") + "\n")
+
+    def rewrite_markdown(self, meeting_id):
+        m = store.one("select * from meetings where id=?", (meeting_id,))
+        if not m or m["status"] != "done":
+            return
+        result = {"title": m["title"], "summary": m["summary"],
+                  "decisions": json.loads(m["decisions"]), "open_questions": json.loads(m["open_questions"]),
+                  "topics": json.loads(m["topics"]), "transcript_text": m["transcript_text"]}
+        self.write_markdown(meeting_id, result)
+
+    def _to_errors(self, path, name, message):
+        try:
+            os.makedirs(self.errors_dir, exist_ok=True)
+            stem, ext = os.path.splitext(name)
+            dest = os.path.join(self.errors_dir, self.unique(self.errors_dir, name))
+            shutil.move(path, dest)
+            with open(os.path.join(self.errors_dir, stem + ".error.txt"), "w") as f:
+                f.write(message + "\n")
+        except OSError:
+            log.exception("could not move failed file to Errors")
+
+    def retry(self, meeting_id):
+        """Re-queue an errored meeting from its copy in Archive or Errors."""
+        m = store.one("select source_name from meetings where id=?", (meeting_id,))
+        if not m:
+            return False
+        for d in (self.archive_dir, self.errors_dir):
+            cand = os.path.join(d, m["source_name"])
+            if os.path.isfile(cand):
+                shutil.copy(cand, os.path.join(self.watch_dir, m["source_name"]))
+                store.set_status(meeting_id, "queued", "Re-queued")
+                store.log_event(meeting_id, "Re-queued for another run")
+                return True
+        return False
+
+    def reprocess(self, meeting_id):
+        """Rerun the summary on a finished meeting's stored transcript."""
+        m = store.one("select * from meetings where id=?", (meeting_id,))
+        if not m:
+            return
+        if not m["transcript_text"]:
+            self.retry(meeting_id)
+            return
+        store.set_status(meeting_id, "working", "Summarizing")
+        store.log_event(meeting_id, f"Re-running the summary with {self.llm_model}")
+        try:
+            result = summarize.summarize(m["transcript_text"], self.llm_model)
+            result.update(duration=m["duration"], language=m["language"],
+                          speaker_count=m["speakers"], transcript_text=m["transcript_text"])
+            lines = [{"start": l["start"], "end": l["end"], "speaker": l["speaker"], "text": l["text"]}
+                     for l in store.all_rows(
+                         "select start, end, speaker, text from transcript_lines where meeting_id=? order by position",
+                         (meeting_id,))]
+            store.save_result(meeting_id, result, lines)
+            self.rewrite_markdown(meeting_id)
+            store.log_event(meeting_id, "Re-summary done")
+        except Exception as exc:  # noqa: BLE001
+            store.set_status(meeting_id, "error", "", str(exc))
+
+    @staticmethod
+    def slug(text):
+        stem, _ = os.path.splitext(text)
+        keep = [c if (c.isalnum() or c in "-_ ") else "-" for c in stem]
+        slug = "".join(keep).strip().replace(" ", "-").lower()
+        return (slug or "meeting")[:80]
+
+    @staticmethod
+    def unique(directory, name):
+        stem, ext = os.path.splitext(name)
+        cand = os.path.join(directory, name)
+        n = 2
+        while os.path.exists(cand):
+            cand = os.path.join(directory, f"{stem}-{n}{ext}")
+            n += 1
+        return cand

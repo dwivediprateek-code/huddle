@@ -1,0 +1,289 @@
+"""Huddle server: the web app on 127.0.0.1 and the process entry point."""
+import html
+import json
+import logging
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs, unquote
+
+import database as store
+import summarize
+from watch import Watcher
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+log = logging.getLogger("huddle")
+
+
+def env(key, default):
+    return os.environ.get(key, default)
+
+
+WATCHER = Watcher(env("HUDDLE_WATCH_DIR", "~/pCloudDrive/Huddle/Inbox"),
+                  env("HUDDLE_OUT_DIR", "~/pCloudDrive/Huddle"),
+                  env("HUDDLE_WHISPER_MODEL", "small"),
+                  env("HUDDLE_LLM", "gemma4:12b"))
+
+
+def esc(t):
+    return html.escape(str(t or ""))
+
+
+def status_chip(m):
+    if m["status"] == "done":
+        return '<span class="chip ok">done</span>'
+    if m["status"] == "error":
+        return '<span class="chip bad" title="' + esc(m["error"]) + '">error</span>'
+    return '<span class="chip work">' + esc(m["detail"] or m["status"]) + '</span>'
+
+
+PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Huddle</title><style>
+:root{{--ink:#1a1c1e;--mut:#6b7075;--line:#e4e6e9;--bg:#fafafa;--card:#fff;--acc:#2f6f4f}}
+*{{box-sizing:border-box}} body{{margin:0;font:16px/1.55 system-ui,sans-serif;color:var(--ink);background:var(--bg)}}
+header{{background:var(--card);border-bottom:1px solid var(--line);padding:14px 22px;display:flex;gap:18px;align-items:center}}
+header h1{{font-size:18px;margin:0}} header h1 span{{color:var(--acc)}}
+header nav a{{color:var(--mut);text-decoration:none;margin-right:14px}}
+header nav a.on{{color:var(--ink);font-weight:600}}
+main{{max-width:900px;margin:0 auto;padding:22px 16px 60px}}
+a{{color:var(--acc)}}
+.chip{{font-size:12px;padding:2px 9px;border-radius:99px;background:#eee;color:var(--mut);white-space:nowrap}}
+.chip.ok{{background:#e3f2e9;color:#20623f}} .chip.bad{{background:#fbe4e4;color:#8f2020}} .chip.work{{background:#eef;}}
+.card{{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px;margin:14px 0}}
+.muted{{color:var(--mut)}} small{{color:var(--mut)}}
+table{{width:100%;border-collapse:collapse}} td,th{{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:top}}
+tr.meet td{{cursor:pointer}} tr.meet:hover{{background:#f4f6f5}}
+input[type=search],input[type=text]{{padding:9px 12px;border:1px solid var(--line);border-radius:9px;font-size:15px;width:100%}}
+button{{padding:8px 14px;border:1px solid var(--line);border-radius:9px;background:var(--card);cursor:pointer;font-size:14px}}
+button.go{{background:var(--acc);color:#fff;border-color:var(--acc)}}
+.done{{opacity:.55;text-decoration:line-through}}
+.acts li{{margin:7px 0;list-style:none}}
+.acts{{padding:0}}
+.ts{{color:var(--mut);font-variant-numeric:tabular-nums;font-size:13px}}
+.spk{{font-weight:600;color:var(--acc)}}
+pre.transcript{{white-space:pre-wrap;font:14px/1.6 ui-monospace,monospace;background:#f4f5f4;padding:14px;border-radius:10px;overflow-x:auto}}
+.notice{{border-left:4px solid #d9a13c;background:#fdf6e7;padding:10px 14px;border-radius:8px;margin:12px 0}}
+h2{{font-size:16px;margin:22px 0 8px}} h3{{margin:16px 0 4px;font-size:15px}}
+.row{{display:flex;gap:10px;flex-wrap:wrap;align-items:center}}
+.badge{{background:#f1f2f2;border-radius:8px;padding:2px 9px;font-size:13px;color:var(--mut)}}
+@media(max-width:600px){{main{{padding:14px 10px 50px}}}}
+</style></head><body>
+<header><h1>Huddle<span>.</span></h1>
+<nav><a href="/" class="{nav_home}">Meetings</a><a href="/search" class="{nav_search}">Search</a><a href="/settings" class="{nav_settings}">Settings</a></nav></header>
+<main>{body}</main></body></html>"""
+
+
+def layout(body, nav="home"):
+    return PAGE.format(body=body, **{f"nav_{k}": ("on" if k == nav else "") for k in ("home", "search", "settings")})
+
+
+def page_home(qs):
+    meetings = store.all_rows("select * from meetings order by id desc limit 200")
+    pending = [m for m in meetings if m["status"] in ("queued", "working")]
+    inbox_files = 0
+    try:
+        inbox_files = len([n for n in os.listdir(WATCHER.watch_dir) if not n.startswith(".")])
+    except OSError:
+        pass
+    rows = []
+    for m in meetings:
+        acts = store.db().execute("select count(*) c from action_items where meeting_id=? and done=0",
+                                  (m["id"],)).fetchone()["c"]
+        when = m["created"][:16]
+        rows.append(
+            f'<tr class="meet" onclick="location.href=\'/meeting/{m["id"]}\'">'
+            f'<td><b>{esc(m["title"]) or esc(m["source_name"])}</b><br><small class="muted">{esc(when)} · {esc(m["source_name"])}</small></td>'
+            f'<td class="muted">{esc(m["duration"] and f"{int(m["duration"]//60)} min")}</td>'
+            f'<td>{"⚠️ " + str(acts) + " open" if acts and m["status"]=="done" else ""}</td>'
+            f'<td>{status_chip(m)}</td></tr>')
+    notice = ""
+    if not summarize.ollama_ok(WATCHER.llm_model):
+        notice = f'<div class="notice">Ollama is not answering at 127.0.0.1:11434, or {esc(WATCHER.llm_model)} is not pulled. Summaries will fail until it is running.</div>'
+    if not os.path.isdir(WATCHER.watch_dir):
+        notice += f'<div class="notice">The watch folder does not exist yet: <b>{esc(WATCHER.watch_dir)}</b>. Create it (or let pCloud sync) and drop recordings there.</div>'
+    body = notice + f"""
+<div class="card"><div class="row">
+<form action="/" method="get" style="flex:1"><input type="search" name="q" placeholder="Search meetings…" value="{esc(qs.get("q",[""])[0])}"></form>
+</div>
+<p class="muted" style="margin:10px 0 0">Watching <b>{esc(WATCHER.watch_dir)}</b> · {inbox_files} file(s) in the inbox · {len(pending)} processing now</p></div>
+<table><tr><th>Meeting</th><th>Length</th><th>Actions</th><th>Status</th></tr>
+{''.join(rows) if rows else '<tr><td colspan="4" class="muted">No meetings yet. Drop a recording into the Inbox folder in pCloud.</td></tr>'}</table>"""
+    if qs.get("q"):
+        hits = store.search(qs["q"][0])
+        if hits:
+            body = f"<h2>Results for “{esc(qs['q'][0])}”</h2>" + "".join(
+                f'<div class="card"><a href="/meeting/{h["id"]}"><b>{esc(h["title"]) or "Meeting"}</b></a><br><small class="muted">{esc(h["created"][:16])}</small><p style="margin:6px 0 0">…{esc(h["snippet"])}…</p></div>' for h in hits)
+    return layout(body)
+
+
+def page_meeting(mid):
+    m = store.one("select * from meetings where id=?", (mid,))
+    if not m:
+        return layout("<div class='card'>That meeting is gone.</div>")
+    acts = store.all_rows("select * from action_items where meeting_id=? order by position", (mid,))
+    lines = store.all_rows("select * from transcript_lines where meeting_id=? order by position", (mid,))
+    events = store.all_rows("select * from events where meeting_id=? order by id", (mid,))
+    import transcribe as tr
+    decisions = json.loads(m["decisions"])
+    questions = json.loads(m["open_questions"])
+    topics = json.loads(m["topics"])
+
+    act_html = "<ul class='acts'>" + "".join(
+        f"<li><input type='checkbox' data-act='{a['id']}' {'checked' if a['done'] else ''}> "
+        f"<span class=\"{'done' if a['done'] else ''}\">{esc(a['task'])}"
+        + (f" — <b>{esc(a['owner'])}</b>" if a["owner"] else "")
+        + (f" <span class='badge'>due {esc(a['due'])}</span>" if a["due"] else "")
+        + "</span></li>" for a in acts) + "</ul>"
+    if not acts:
+        act_html = "<p class='muted'>No action items were found.</p>"
+
+    transcript = "".join(
+        f"<p><span class='ts'>{esc(tr.format_ts(l['start']))}</span> "
+        f"<span class='spk'>{esc(l['speaker'])}</span> {esc(l['text'])}</p>" for l in lines)
+    if not transcript and m["transcript_text"]:
+        transcript = f"<pre class='transcript'>{esc(m['transcript_text'])}</pre>"
+
+    facts = f"{esc(m['created'][:16])}"
+    if m["duration"]:
+        facts += f" · {int(m['duration']//60)} min {int(m['duration']%60)} s"
+    if m["language"]:
+        facts += f" · {esc(m['language'])}"
+    if m["speakers"]:
+        facts += f" · {m['speakers']} speakers"
+    topics_html = " ".join(f"<span class='badge'>{esc(t)}</span>" for t in topics)
+
+    body = f"""
+<div class="row" style="justify-content:space-between">
+<h2 style="margin:4px 0">{esc(m["title"]) or esc(m["source_name"])}</h2>
+<div class="row">
+<form method="post" action="/meeting/{mid}/rerun"><button>Rerun</button></form>
+<form method="post" action="/meeting/{mid}/delete" onsubmit="return confirm('Delete this meeting?')"><button>Delete</button></form>
+</div></div>
+<p class="muted">{facts} · {status_chip(m)} {topics_html}</p>
+{('<div class="notice">' + esc(m['error']) + '</div>') if m['error'] else ''}
+<div class="card"><h3 style="margin-top:0">Summary</h3><p>{esc(m['summary']) or '<span class=muted>Not ready yet.</span>'}</p>
+{('<h3>Decisions</h3><ul>' + ''.join(f'<li>{esc(d)}</li>' for d in decisions) + '</ul>') if decisions else ''}
+{('<h3>Open questions</h3><ul>' + ''.join(f'<li>{esc(d)}</li>' for d in questions) + '</ul>') if questions else ''}</div>
+<div class="card"><h3 style="margin-top:0">Action items</h3>{act_html}</div>
+<div class="card"><h3 style="margin-top:0">Transcript</h3>{transcript or "<p class=muted>Not ready yet.</p>"}</div>
+<div class="card"><h3 style="margin-top:0">What happened</h3><small>{'<br>'.join(esc(e['created'][11:16]) + ' ' + esc(e['text']) for e in events) or '—'}</small></div>
+<script>
+document.querySelectorAll("input[data-act]").forEach(function(box){{
+  box.addEventListener("change", function(){{
+    fetch("/action/" + box.dataset.act + "/toggle", {{method:"POST"}}).then(function(){{ location.reload(); }});
+  }});
+}});
+</script>"""
+    return layout(body, nav="home")
+
+
+def page_settings():
+    watch_ok = os.path.isdir(WATCHER.watch_dir)
+    out_ok = os.path.isdir(os.path.join(WATCHER.out_dir, "Meetings"))
+    lines = [
+        f"Watch folder: <b>{esc(WATCHER.watch_dir)}</b> — {'exists' if watch_ok else '<b>missing</b>'}",
+        f"Output folder: <b>{esc(WATCHER.out_dir)}</b> — {'Meetings folder exists' if out_ok else 'not created yet'}",
+        f"Whisper model: <b>{esc(WATCHER.whisper_model)}</b> (faster-whisper, downloads on first use)",
+        f"Summary model: <b>{esc(WATCHER.llm_model)}</b> via Ollama — {'reachable' if summarize.ollama_ok(WATCHER.llm_model) else '<b>not reachable</b>'}",
+        f"Speaker labels: <b>{'on — HF_TOKEN is set' if os.environ.get('HF_TOKEN') else 'off — set HF_TOKEN in .env to enable pyannote'}</b>",
+    ]
+    errs = store.all_rows("select * from meetings where status='error' order by id desc")
+    err_html = "".join(
+        f"<tr><td><a href='/meeting/{e['id']}'>{esc(e['title']) or esc(e['source_name'])}</a><br><small class='muted'>{esc(e['error'])}</small></td>"
+        f"<td><form method='post' action='/meeting/{e['id']}/retry'><button>Retry</button></form></td></tr>" for e in errs)
+    body = f"<div class='card'>" + "<br>".join(lines) + "</div>" + (
+        f"<h2>Failed meetings</h2><table>{err_html}</table>" if errs else "")
+    return layout(body, nav="settings")
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):  # keep the console quiet
+        pass
+
+    def _send(self, text, code=200, ctype="text/html; charset=utf-8"):
+        data = text.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path, qs = parsed.path, parse_qs(parsed.query)
+        try:
+            if path in ("/", ""):
+                return self._send(page_home(qs))
+            if path == "/search":
+                return self._send(page_home({**qs, "q": qs.get("q", [""]) and qs["q"]}))
+            if path == "/settings":
+                return self._send(page_settings())
+            if path.startswith("/meeting/"):
+                mid = int(path.split("/")[2])
+                return self._send(page_meeting(mid))
+            if path == "/healthz":
+                return self._send("ok", ctype="text/plain")
+            return self._send(layout("<div class='card'>Not found.</div>"), code=404)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("request failed: %s", path)
+            return self._send(layout(f"<div class='card'>Something broke: {esc(exc)}</div>"), code=500)
+
+    def _read_post(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        return parse_qs(self.rfile.read(length).decode())
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        parts = path.strip("/").split("/")
+        try:
+            if len(parts) == 3 and parts[1] == "action" and parts[2] == "toggle" and parts[0].isdigit():
+                store.run("update action_items set done = 1 - done where id=?", (int(parts[0]),))
+                meeting_id = store.one("select meeting_id from action_items where id=?", (int(parts[0]),))
+                if meeting_id:
+                    WATCHER.rewrite_markdown(meeting_id["meeting_id"])
+                return self._send("ok", ctype="text/plain")
+            if len(parts) == 3 and parts[0] == "meeting":
+                mid = int(parts[1])
+                if parts[2] == "rerun":
+                    WATCHER.reprocess(mid)
+                elif parts[2] == "delete":
+                    store.run("delete from meetings where id=?", (mid,))
+                    self.send_response(303)
+                    self.send_header("Location", "/")
+                    self.end_headers()
+                    return
+                elif parts[2] == "retry":
+                    WATCHER.retry(mid)
+                self.send_response(303)
+                self.send_header("Location", f"/meeting/{mid}")
+                self.end_headers()
+                return
+            self.send_response(303)
+            self.send_header("Location", "/")
+            self.end_headers()
+        except Exception as exc:  # noqa: BLE001
+            log.exception("post failed: %s", path)
+            return self._send(layout(f"<div class='card'>Something broke: {esc(exc)}</div>"), code=500)
+
+
+def main():
+    port = int(env("HUDDLE_PORT", "8010"))
+    store.init()
+    WATCHER.ensure_folders()
+    WATCHER.start()
+    # Any meetings stuck "working" from a previous run are marked so the UI is honest.
+    store.run("update meetings set status='error', error='Interrupted by a restart' where status in ('queued','working')")
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    log.info("Huddle listening on http://localhost:%d — watching %s", port, WATCHER.watch_dir)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

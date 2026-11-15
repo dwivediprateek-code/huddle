@@ -1,0 +1,90 @@
+"""Transcription stage: ffmpeg conversion, faster-whisper, optional speaker labels."""
+import logging
+import os
+import subprocess
+
+log = logging.getLogger("huddle")
+
+AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".mp4", ".mov", ".mkv", ".webm", ".ogg", ".opus", ".aac", ".flac", ".wma", ".amr", ".3gp", ".aiff"}
+
+_model_cache = {}
+
+
+def is_audio(name):
+    return os.path.splitext(name)[1].lower() in AUDIO_EXTS
+
+
+def convert(src, work_dir):
+    """ffmpeg to 16k mono wav. Returns (wav path, duration seconds)."""
+    os.makedirs(work_dir, exist_ok=True)
+    wav = os.path.join(work_dir, "audio.wav")
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", src, "-ac", "1", "-ar", "16000", "-vn", wav],
+        check=True, capture_output=True)
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of",
+         "default=noprint_wrappers=1:nokey=1", wav],
+        check=True, capture_output=True, text=True)
+    return wav, float(out.stdout.strip())
+
+
+def transcribe(wav, model_name):
+    """faster-whisper. Returns (segments, language). Missing library raises RuntimeError."""
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        raise RuntimeError("faster-whisper is not installed. Run ./setup.sh once, then restart Huddle.")
+    if model_name not in _model_cache:
+        _model_cache[model_name] = WhisperModel(
+            model_name, device="cpu", compute_type="int8", download_root=MODEL_DIR)
+    segments, info = _model_cache[model_name].transcribe(wav, vad_filter=True)
+    segs = [{"start": s.start, "end": s.end, "text": s.text.strip()} for s in segments
+            if s.text.strip()]
+    return segs, (info.language or "")
+
+
+MODEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "whisper")
+
+
+def label_speakers(wav, segments, min_speakers=1, max_speakers=8):
+    """pyannote via WhisperX. Returns (segments with speaker labels, speaker count).
+
+    On any failure returns (segments, 0) so a plain transcript still ships.
+    """
+    try:
+        from pyannote.audio import Pipeline
+        from huggingface_hub import whoami
+        whoami()  # fails fast with a clear error when HF_TOKEN is absent or wrong
+        pipeline = Pipeline.from_pretrained(
+            "pyannote/speaker-diarization-3.1", use_auth_token=os.environ.get("HF_TOKEN"))
+        result = pipeline(wav)
+        labels = sorted({label for _, _, label in result.itertracks(yield_label=True)})
+        segments = list(segments)
+        for seg in segments:
+            assigned, best = "", 0.0
+            for track, _, label in result.itertracks(yield_label=True):
+                overlap = min(seg["end"], track.end) - max(seg["start"], track.start)
+                if overlap > best:
+                    best, assigned = overlap, label
+            seg["speaker"] = assigned or "Speaker ?"
+        remap = {old: f"Speaker {i + 1}" for i, old in enumerate(labels)}
+        for seg in segments:
+            seg["speaker"] = remap.get(seg["speaker"], seg["speaker"])
+        return segments, len(labels)
+    except Exception as exc:  # noqa: BLE001 - diarization must never kill a meeting
+        log.warning("diarization skipped: %s", exc)
+        return segments, 0
+
+
+def transcript_text(segments):
+    parts = []
+    for seg in segments:
+        stamp = format_ts(seg["start"])
+        who = f" {seg.get('speaker')}" if seg.get("speaker") else ""
+        parts.append(f"[{stamp}]{who}: {seg['text']}")
+    return "\n".join(parts)
+
+
+def format_ts(seconds):
+    seconds = int(seconds or 0)
+    return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"

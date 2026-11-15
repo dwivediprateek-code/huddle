@@ -1,0 +1,94 @@
+# Huddle — Spec
+
+Huddle is a local meeting transcriber. Drop a meeting recording into the Huddle folder in pCloud, and Huddle transcribes it, writes a summary, and lists the action items. It runs on this computer. Nothing leaves the machine except model downloads. Times are India time (Asia/Kolkata).
+
+The app watches `~/pCloudDrive/Huddle/Inbox`. When a new audio or video file lands there and has finished syncing, Huddle processes it and writes results back into `~/pCloudDrive/Huddle/Meetings/<meeting name>/`. A browser app at `http://localhost:8010` shows every meeting, the transcript with speaker labels, the summary, the action items, and a search across all meetings.
+
+## The pCloud folders
+
+pCloud syncs files into `~/pCloudDrive`. Huddle keeps everything for itself under one folder named after the app.
+
+| Folder | What happens there |
+| --- | --- |
+| `~/pCloudDrive/Huddle/Inbox` | The only folder to watch. Drop recordings here. |
+| `~/pCloudDrive/Huddle/Meetings/<name>/` | Huddle writes `summary.md`, `actions.md`, and `transcript.md` here. |
+| `~/pCloudDrive/Huddle/Errors/` | A file whose processing failed is moved here with a `<name>.error.txt` beside it. |
+| `~/pCloudDrive/Huddle/Archive/` | The original recording after a successful run. |
+
+Huddle creates these folders at startup when missing. Files still being written by the pCloud sync are never picked up: a file is only processed once its size has been unchanged for two checks five seconds apart, and files ending in `.part`, `.partial`, `.tmp`, `~`, or starting with `.` are ignored until renamed by sync.
+
+## Pipeline
+
+Every meeting goes through the same five steps. Each step writes its progress into the job row so the web page can show where a file is.
+
+1. **Ingest.** New file in Inbox, size stable. `ffmpeg` converts it to 16 kHz mono WAV in a work folder under `media/work/`. ffprobe reports duration.
+2. **Transcribe.** faster-whisper (model configurable, default `small`, language auto-detected) produces segments with start and end times.
+3. **Label speakers.** When `HF_TOKEN` is set, WhisperX/pyannote attaches a speaker label to each segment and turns "Speaker 0" into "Speaker 1", "Speaker 2". Without the token the transcript is one flowing voice with timestamps. A settings page control re-runs labeling on an old meeting once a token is added.
+4. **Summarize.** The transcript is split into chunks that fit the model context. `gemma4:12b` in Ollama summarizes each chunk, and a second call merges those into one result returned as JSON: title, one-paragraph summary, decisions made, action items each with task, owner, and due date, open questions, and topic tags. JSON is parsed defensively; a malformed answer is retried once, then the raw text is kept as the summary. One Ollama call runs at a time, like Personal Poster.
+5. **Deliver.** The meeting, its action items, and the transcript are saved in SQLite. The three markdown files are written into the pCloud meeting folder. The original recording moves to Archive.
+
+## What a meeting page shows
+
+| Part | What it is |
+| --- | --- |
+| Title and facts | Meeting name, date and time, duration, number of speakers, source file, language |
+| Summary | The one-paragraph summary |
+| Decisions | Bulleted list of decisions made |
+| Action items | Checkbox list: task, owner, due date. A checkbox state is remembered. |
+| Open questions | Bulleted list |
+| Transcript | Every line with a timestamp and speaker label, newest pages scrollable, search within the page |
+| Actions | Re-run transcription, re-run summary, fix the title, delete the meeting |
+
+## Screens
+
+| Page | Address | What it is for |
+| --- | --- | --- |
+| Meetings | `/` | Every meeting, newest first, with status chips for the ones still processing. Inbox status and the pending count. |
+| Meeting | `/meeting/<id>` | Everything listed above for one meeting. |
+| Search | `/search?q=` | Full-text search across titles, summaries, and transcripts. |
+| Settings | `/settings` | Watch folder paths and what exists, model names, HF token present or missing, Ollama reachable, re-label button, failed jobs with retry. |
+
+## Storage
+
+SQLite at `data.sqlite`, mode 600, WAL. One database, one process.
+
+- `meetings` — id, title, created, source filename, folder name, duration seconds, language, speaker count, summary, decisions, open questions, topics, status (`queued`, `working`, `done`, `error`), status detail, error text, transcript text.
+- `action_items` — id, meeting id, task, owner, due date, done flag, order.
+- `transcript_lines` — id, meeting id, start seconds, end seconds, speaker, text. Powers the transcript page and search.
+- `events` — processing log lines per meeting, shown on the meeting page as "what happened".
+
+Action item checkbox state and title edits live here too; pCloud markdown files are rewritten on those edits so both copies agree.
+
+## Configuration
+
+A `.env` file in this folder. Optional keys with defaults:
+
+- `HUDDLE_WATCH_DIR` — default `~/pCloudDrive/Huddle/Inbox`.
+- `HUDDLE_OUT_DIR` — default `~/pCloudDrive/Huddle`.
+- `HUDDLE_PORT` — default `8010`, listens on `127.0.0.1` only.
+- `HUDDLE_WHISPER_MODEL` — default `small`. `base` for speed, `large-v3` for accuracy.
+- `HUDDLE_LLM` — default `gemma4:12b`.
+- `HF_TOKEN` — free HuggingFace token; enables speaker labels. Missing token means plain transcript, not an error.
+- `HUDDLE_AUTH` — off by default, same posture as Personal Poster.
+
+## Run
+
+From this folder:
+
+```bash
+./setup.sh        # first time: creates the uv venv with Python 3.12 and installs models' libraries
+source .venv/bin/activate
+python3 server.py
+```
+
+`systemd --user` unit `huddle.service` can run it with `Restart=on-failure`.
+
+The server works without the ML libraries installed: pages render, the watcher finds files, and each job fails with a clear message naming the missing library, so setup problems are visible, not silent.
+
+## Not yet built (later work)
+
+- Speaker renaming in the browser ("Speaker 1" → "Priya") applied across the transcript.
+- A weekly digest of all action items still open.
+- Export to PDF.
+- Live recording from the browser microphone.
+- Multi-workspace support.

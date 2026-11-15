@@ -1,0 +1,134 @@
+"""Summary stage: Ollama turns a transcript into title, summary, decisions, actions."""
+import json
+import logging
+import os
+import re
+import urllib.request
+
+log = logging.getLogger("huddle")
+
+OLLAMA_URL = os.environ.get("HUDDLE_OLLAMA_URL", "http://127.0.0.1:11434")
+CHUNK_CHARS = 6000  # ~1.5k tokens per chunk, well inside a 12b model's context
+
+PROMPT = """You are a meeting note taker. Read this part of a meeting transcript and answer in JSON only, no markdown fences, with these keys:
+title: a short meeting title (5 words or fewer), or null if this is only a fragment
+summary: 2-4 sentences on what was discussed and decided
+decisions: list of strings, decisions that were made
+action_items: list of objects with keys "task", "owner" (a name or empty), "due" (a date as YYYY-MM-DD or empty)
+open_questions: list of strings, questions left unanswered or follow-ups raised
+topics: up to 6 short topic tags
+Transcript part:
+{body}"""
+
+
+def _chat(model, prompt):
+    body = json.dumps({
+        "model": model, "prompt": prompt, "stream": False, "format": "json",
+        "options": {"temperature": 0.2},
+    }).encode()
+    req = urllib.request.Request(
+        OLLAMA_URL + "/api/generate", data=body,
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        out = json.loads(resp.read())
+    return out.get("response") or ""
+
+
+def _parse(text):
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    return data
+
+
+def _merge(partials, model):
+    prompt = """You are a meeting note taker. Below are notes extracted from consecutive parts of one meeting transcript. Merge them into one final JSON object with these keys:
+title (5 words or fewer), summary (one paragraph), decisions (list of strings),
+action_items (list of objects with keys "task", "owner", "due" — merge duplicates),
+open_questions (list of strings), topics (up to 6 short tags).
+Answer in JSON only, no markdown fences.
+Notes:
+{body}""".format(body=json.dumps(partials, ensure_ascii=False)[:40000])
+    try:
+        data = _parse(_chat(model, prompt))
+    except Exception:
+        return _merge_naive(partials)
+    return normalize(data)
+
+
+def _merge_naive(partials):
+    merged = {"title": "", "summary": "", "decisions": [], "action_items": [],
+              "open_questions": [], "topics": []}
+    seen_tasks = set()
+    for p in partials:
+        if not merged["title"]:
+            merged["title"] = p.get("title") or ""
+        merged["summary"] = (merged["summary"] + " " + (p.get("summary") or "")).strip()
+        for k in ("decisions", "open_questions", "topics"):
+            for v in p.get(k) or []:
+                if v and v not in merged[k]:
+                    merged[k].append(v)
+        for item in p.get("action_items") or []:
+            key = (item.get("task") or "").lower()
+            if item.get("task") and key not in seen_tasks:
+                seen_tasks.add(key)
+                merged["action_items"].append(item)
+    merged["topics"] = merged["topics"][:6]
+    return normalize(merged)
+
+
+def normalize(data):
+    """Coerce whatever the model returned into safe shapes."""
+    out = {}
+    out["title"] = str(data.get("title") or "").strip()[:120]
+    out["summary"] = str(data.get("summary") or "").strip()
+    out["decisions"] = [str(d).strip() for d in (data.get("decisions") or []) if str(d).strip()]
+    out["open_questions"] = [str(d).strip() for d in (data.get("open_questions") or []) if str(d).strip()]
+    topics = []
+    for t in data.get("topics") or []:
+        t = str(t).strip()
+        if t and t.lower() not in [x.lower() for x in topics]:
+            topics.append(t)
+    out["topics"] = topics[:6]
+    items = []
+    for raw in data.get("action_items") or []:
+        if isinstance(raw, str):
+            raw = {"task": raw}
+        task = str(raw.get("task") or "").strip()
+        if task:
+            items.append({"task": task, "owner": str(raw.get("owner") or "").strip(),
+                          "due": str(raw.get("due") or "").strip()})
+    out["action_items"] = items
+    return out
+
+
+def summarize(transcript, model):
+    """Map-reduce over transcript chunks. Raises on Ollama being unreachable."""
+    text = transcript.strip()
+    if not text:
+        raise RuntimeError("transcript is empty; nothing to summarize")
+    chunks = [text[i:i + CHUNK_CHARS] for i in range(0, len(text), CHUNK_CHARS)] or [text]
+    partials = []
+    for i, chunk in enumerate(chunks):
+        prompt = PROMPT.format(body=chunk)
+        try:
+            partials.append(_parse(_chat(model, prompt)))
+        except Exception:
+            # One retry, then keep going with whatever other chunks gave us.
+            partials.append(_parse(_chat(model, prompt)))
+        log.info("summarized chunk %d/%d", i + 1, len(chunks))
+    if len(chunks) == 1:
+        return normalize(partials[0])
+    return _merge(partials, model)
+
+
+def ollama_ok(model):
+    try:
+        with urllib.request.urlopen(OLLAMA_URL + "/api/tags", timeout=5) as resp:
+            names = [m.get("name", "") for m in json.loads(resp.read()).get("models", [])]
+        return any(n == model or n.startswith(model.split(":")[0] + ":") for n in names)
+    except Exception:
+        return False
