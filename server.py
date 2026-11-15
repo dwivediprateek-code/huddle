@@ -453,6 +453,7 @@ def page_meeting(mid):
     topics = json.loads(m["topics"])
     insights = json.loads(m["insights"]) if m["insights"] else []
     detailed_notes = json.loads(m["detailed_notes"]) if m["detailed_notes"] else []
+    speaker_profiles = json.loads(m["speaker_profiles"]) if m["speaker_profiles"] else []
     quotes = json.loads(m["quotes"]) if m["quotes"] else []
     headline = m["headline"] or ""
     topic_list = [t for t in store.get_setting("topics", "").split(",") if t.strip()]
@@ -472,6 +473,27 @@ def page_meeting(mid):
             f"<span class='muted'>{int(100 * secs / total_talk)}%</span></div>"
             for spk, secs in sorted(talk.items(), key=lambda kv: -kv[1]))
         talk_html = f"<div class='pane'><h3>Talk time</h3>{bars}</div>"
+
+    profiles_html = ""
+    if speaker_profiles:
+        cards = []
+        for p in speaker_profiles:
+            pats = "".join(f"<li>{esc(x)}</li>" for x in p.get("patterns") or [])
+            cards.append(
+                f"<div class='spcard'><div class='row'>{avatar(p.get('speaker'))}"
+                f"<b>{esc(p.get('speaker'))}</b>"
+                + (f" <span class='chip'>{esc(p.get('mood'))}</span>" if p.get("mood") else "")
+                + "</div>"
+                + (f"<div class='def'><span>Tone</span><span>{esc(p.get('tone'))}</span></div>" if p.get("tone") else "")
+                + (f"<div class='def'><span>Demeanour</span><span>{esc(p.get('demeanour'))}</span></div>" if p.get("demeanour") else "")
+                + (f"<div class='def'><span>Style</span><span>{esc(p.get('style'))}</span></div>" if p.get("style") else "")
+                + (f"<ul class='notes' style='margin-top:8px'>{pats}</ul>" if pats else "")
+                + (f"<blockquote class='quote'>{esc(p.get('evidence'))}</blockquote>" if p.get("evidence") else "")
+                + "</div>")
+        profiles_html = ("<div class='pane'><h3>Speaker style &amp; tone</h3>"
+                         "<p class='sub' style='margin:0 0 6px'>Inferred from how each person speaks — "
+                         "word choice, rhythm, question patterns, mood cues.</p>"
+                         + "".join(cards) + "</div>")
 
     def tline_html(l):
         spk = esc(l["speaker"])
@@ -533,6 +555,7 @@ def page_meeting(mid):
 {('<div class="pane"><h3>Open questions</h3>' + icon_list(questions, '?', 'questions', people) + '</div>') if questions else ''}
 {('<div class="pane"><h3>In their words</h3>' + ''.join(f'<blockquote class="quote">{decorate(q, people)}</blockquote>' for q in quotes) + '</div>') if quotes else ''}
 <div class="pane"><h3>Action items</h3>{act_html}</div>
+{profiles_html}
 {talk_html}
 {clips_html}"""
 
@@ -1063,6 +1086,7 @@ blockquote.quote:last-child{{margin-bottom:0}}
 ul.notes{{margin:0;padding-left:18px}}
 ul.notes li{{margin:0 0 8px;font-size:14px;line-height:1.6}}
 ul.notes li::marker{{color:var(--accent)}}
+.spcard{{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:10px 0;background:var(--surface2)}}
 .owner-head{{display:flex;gap:10px;align-items:center;justify-content:space-between;position:sticky;top:58px;background:var(--surface);z-index:2;padding-bottom:6px;border-bottom:1px solid var(--line);margin-bottom:4px}}
 .owner{{cursor:pointer;display:inline-flex;gap:8px;align-items:center;border-radius:8px;padding:2px 6px}}
 .owner:hover{{background:var(--accent-soft)}}

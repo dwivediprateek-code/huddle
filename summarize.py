@@ -13,7 +13,9 @@ CHUNK_CHARS = 6000  # ~1.5k tokens per chunk, well inside a 12b model's context
 PROMPT = """You are an expert meeting analyst building a permanent record for someone who was not there. Read this part of a transcript and answer in JSON only, no markdown fences, with these keys:
 title: a specific working title for the meeting (6 words or fewer), or null for a fragment
 headline: one sentence capturing the most important outcome or statement in this part, or null
-summary: 3-5 sentences: what was said, what was concluded, why it matters, grounded in specificsinsights: up to 2 observations that add interpretation beyond the facts — patterns, risks, implications, strengths or concerns — each grounded in the text
+summary: 4-6 sentences of substance: what was said, what was concluded, why it matters, with specifics (names, numbers, dates)
+insights: up to 3 observations that add interpretation beyond the facts — patterns, risks, implications, strengths or concerns — each grounded in the text
+speaker_notes: for each person who speaks in this part, an object with keys "speaker" (their label), "tone" (emotional colour: warm, tense, neutral, enthusiastic…), "demeanour" (confident, hesitant, defensive, collaborative…), "style" (sentence length, jargon, questions vs statements, hedging, fillers), "mood" (energised, tired, frustrated, curious…), "evidence" (one short verbatim phrase that supports these readings)
 notes: up to 15 short factual notes; include EVERY substantive point, with exact names, numbers, dates, roles, technologies and outcomes. Prefer conclusions over mentions. Do not omit anything material.
 decisions: list of strings, decisions that were made
 action_items: list of objects with keys "task" (concrete and verb-first, never "someone should…"), "owner" (a person's name or role; use the exact spellings from known people), "due" (YYYY-MM-DD or empty)
@@ -63,6 +65,7 @@ def _merge(partials, model, style=""):
 title: specific and descriptive, at most 6 words, never generic like "discussion" or "meeting"
 headline: one sentence that captures the single most important outcome
 summary: a thorough brief of 500-700 words in 4-5 paragraphs separated by blank lines: (1) context — who was involved, the purpose and setting; (2) the discussion in detail — the substance, arguments, trade-offs, examples and numbers actually mentioned; (3) decisions and their reasoning — what was agreed and why, including dissenting views; (4) implications, risks and open issues; (5) next steps and what to watch. Wrap the most important phrase in each paragraph in **double asterisks**. Write flowing prose, not bullet lists — the reader was not there and should be able to brief someone else after reading this.
+speaker_profiles: for each distinct speaker, one object with keys "speaker", "tone", "demeanour", "style", "mood", "patterns" (2-4 short repeated habits observed across the meeting, e.g. "answers with a counter-question before committing"), "evidence" (one short verbatim quote). Base these strictly on how they speak in the transcript — word choice, rhythm, hedging, question patterns, mood cues — and merge the per-chunk speaker notes; note where a reading changes during the meeting.
 detailed_notes: a complete, ordered record of everything substantive discussed — one entry per point, 15-30 entries. Prefix each with its topic, like "Pricing — the team agreed X because Y". Cover every topic and argument in the notes above; do not summarise away detail, do not repeat the same point twice.
 insights: 4-6 bullets of genuine synthesis — patterns, risks, implications, strengths or concerns, and what they mean next. Each must add interpretation beyond the summary; never restate it.
 decisions: list of strings, decisions that were made
@@ -92,9 +95,26 @@ Notes:
 
 def _merge_naive(partials):
     merged = {"title": "", "headline": "", "summary": "", "insights": [], "detailed_notes": [],
-              "decisions": [], "action_items": [], "open_questions": [], "topics": [],
-              "quotes": [], "notes": []}
+              "speaker_profiles": [], "decisions": [], "action_items": [],
+              "open_questions": [], "topics": [], "quotes": [], "notes": []}
+    profiles = {}
     seen_tasks = set()
+    for p in partials:
+        for note in p.get("speaker_notes") or []:
+            if not isinstance(note, dict):
+                continue
+            who = str(note.get("speaker") or "").strip()
+            if not who:
+                continue
+            cur = profiles.setdefault(who, {"speaker": who, "tone": "", "demeanour": "",
+                                            "style": "", "mood": "", "patterns": [], "evidence": ""})
+            for key in ("tone", "demeanour", "style", "mood"):
+                val = str(note.get(key) or "").strip()
+                if val and not cur[key]:
+                    cur[key] = val
+            if note.get("evidence") and not cur["evidence"]:
+                cur["evidence"] = str(note["evidence"]).strip()
+    merged["speaker_profiles"] = list(profiles.values())
     for p in partials:
         if not merged["title"]:
             merged["title"] = p.get("title") or ""
@@ -136,6 +156,26 @@ def normalize(data):
     out["insights"] = [str(d).strip() for d in (data.get("insights") or []) if str(d).strip()][:5]
     out["detailed_notes"] = [str(d).strip() for d in (data.get("detailed_notes") or [])
                              if str(d).strip()][:40]
+    profiles = []
+    for raw in data.get("speaker_profiles") or []:
+        if not isinstance(raw, dict):
+            continue
+        who = str(raw.get("speaker") or "").strip()
+        if not who:
+            continue
+        patterns = raw.get("patterns") or []
+        if isinstance(patterns, str):
+            patterns = [patterns]
+        profiles.append({
+            "speaker": who,
+            "tone": str(raw.get("tone") or "").strip()[:160],
+            "demeanour": str(raw.get("demeanour") or "").strip()[:200],
+            "style": str(raw.get("style") or "").strip()[:300],
+            "mood": str(raw.get("mood") or "").strip()[:160],
+            "patterns": [str(p).strip() for p in patterns if str(p).strip()][:4],
+            "evidence": str(raw.get("evidence") or "").strip()[:300],
+        })
+    out["speaker_profiles"] = profiles[:12]
     out["quotes"] = [str(d).strip() for d in (data.get("quotes") or []) if str(d).strip()][:3]
     out["decisions"] = [str(d).strip() for d in (data.get("decisions") or []) if str(d).strip()]
     out["open_questions"] = [str(d).strip() for d in (data.get("open_questions") or []) if str(d).strip()]

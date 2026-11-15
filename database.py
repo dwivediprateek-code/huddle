@@ -38,6 +38,7 @@ create table if not exists meetings (
   headline text not null default '',
   insights json not null default '[]',
   detailed_notes json not null default '[]',
+  speaker_profiles json not null default '[]',
   quotes json not null default '[]',
   decisions json not null default '[]',
   open_questions json not null default '[]',
@@ -118,6 +119,8 @@ def init():
         conn.execute("alter table meetings add column quotes json not null default '[]'")
     if "detailed_notes" not in cols:
         conn.execute("alter table meetings add column detailed_notes json not null default '[]'")
+    if "speaker_profiles" not in cols:
+        conn.execute("alter table meetings add column speaker_profiles json not null default '[]'")
     conn.commit()
 
 
@@ -155,13 +158,14 @@ def save_result(meeting_id, result, lines):
     """Persist the LLM result and transcript; replace previous rows."""
     conn = db()
     conn.execute(
-        "update meetings set title=?, summary=?, headline=?, insights=?, detailed_notes=?, quotes=?, decisions=?, open_questions=?, topics=?,"
+        "update meetings set title=?, summary=?, headline=?, insights=?, detailed_notes=?, speaker_profiles=?, quotes=?, decisions=?, open_questions=?, topics=?,"
         " duration=?, language=?, speakers=?, transcript_text=?, raw_llm=?, status='done', detail='', error=''"
         " where id=?",
         (result.get("title") or "", result.get("summary") or "",
          result.get("headline") or "",
          json.dumps(result.get("insights") or [], ensure_ascii=False),
          json.dumps(result.get("detailed_notes") or [], ensure_ascii=False),
+         json.dumps(result.get("speaker_profiles") or [], ensure_ascii=False),
          json.dumps(result.get("quotes") or [], ensure_ascii=False),
          json.dumps(result.get("decisions") or [], ensure_ascii=False),
          json.dumps(result.get("open_questions") or [], ensure_ascii=False),

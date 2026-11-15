@@ -364,6 +364,18 @@ class Watcher:
                 for n in result["detailed_notes"]:
                     f.write(f"- {n}\n")
                 f.write("\n")
+            if result.get("speaker_profiles"):
+                f.write("## Speaker style & tone\n\n")
+                for p in result["speaker_profiles"]:
+                    f.write(f"### {p.get('speaker') or 'Speaker'}\n\n")
+                    for key in ("tone", "demeanour", "style", "mood"):
+                        if p.get(key):
+                            f.write(f"- **{key.capitalize()}:** {p[key]}\n")
+                    for pat in p.get("patterns") or []:
+                        f.write(f"- {pat}\n")
+                    if p.get("evidence"):
+                        f.write(f"\n> {p['evidence']}\n")
+                    f.write("\n")
             f.write("## Decisions\n\n")
             for d in result.get("decisions") or []:
                 f.write(f"- {d}\n")
@@ -433,6 +445,7 @@ class Watcher:
                   "headline": m["headline"] if "headline" in m.keys() else "",
                   "insights": json.loads(m["insights"]) if m["insights"] else [],
                   "detailed_notes": json.loads(m["detailed_notes"]) if m["detailed_notes"] else [],
+                  "speaker_profiles": json.loads(m["speaker_profiles"]) if m["speaker_profiles"] else [],
                   "quotes": json.loads(m["quotes"]) if m["quotes"] else [],
                   "decisions": json.loads(m["decisions"]), "open_questions": json.loads(m["open_questions"]),
                   "topics": json.loads(m["topics"]), "transcript_text": m["transcript_text"]}
