@@ -138,6 +138,8 @@ class Watcher:
             return False
 
     def ingest(self):
+        if store.get_setting("queue_paused") == "1":
+            return  # paused from Settings so manual re-runs can go first
         try:
             names = sorted(os.listdir(self.watch_dir))
         except OSError:

@@ -618,6 +618,7 @@ def page_settings():
     style_opts = "".join(f"<option value='{k}' {'selected' if k == style else ''}>{v}</option>"
                          for k, v in summarize.STYLES.items())
     profiles = store.voice_profiles()
+    paused = store.get_setting("queue_paused") == "1"
     voices_html = "".join(
         f"<div class='act'><span class='chip ok'>voice</span><span>{avatar(p['name'])} "
         f"<b>{esc(p['name'])}</b> <small class='muted'>{p['samples']} sample(s) · updated {esc(p['updated'][:10])}</small></span>"
@@ -642,8 +643,14 @@ def page_settings():
  value="{esc(store.get_setting('vocabulary', ''))}" placeholder="Huddle, Prateek, pCloud"><button class="go">Save</button></div></form>
 <p class="sub" style="margin:8px 0 0">Names and jargon whispered to the model so it spells them right. Applies to new transcriptions.</p></div>
 
-<div class="card"><h3>Voices</h3>{voices_html}
-<p class="sub" style="margin:8px 0 0">When you name a speaker, Huddle stores their voice fingerprint and recognises them automatically in later meetings (needs a confident match, otherwise the speaker stays unnamed until you label them).</p></div>
+<div class="card"><h3>Voice recognition and queue</h3>{voices_html}
+<p class="sub" style="margin:8px 0 0">When you name a speaker, Huddle stores their voice fingerprint and recognises them automatically in later meetings (needs a confident match, otherwise the speaker stays unnamed until you label them).</p>
+<form method="post" action="/settings/queue" style="margin-top:12px"><div class="row">
+<input type="hidden" name="paused" value="{0 if paused else 1}">
+<span class="chip {'bad' if paused else ''}">{'Queue paused' if paused else 'Queue running'}</span>
+<button class="mini">{'Resume the queue' if paused else 'Pause the queue'}</button>
+</div></form>
+<p class="sub" style="margin:8px 0 0">Recordings process one at a time. Pause the queue to run re-summaries first; nothing is lost either way.</p></div>
 
 <div class="card"><h3>System</h3>{health_html}</div>
 <div class="card"><h3>Recent activity</h3>{ev_html}</div>
@@ -1271,6 +1278,9 @@ class Handler(BaseHTTPRequestHandler):
                     store.set_setting("vocabulary", (form.get("vocab") or [""])[0].strip())
                 elif parts[1] == "style":
                     store.set_setting("style", (form.get("style") or ["general"])[0].strip())
+                elif parts[1] == "queue":
+                    paused = "1" if (form.get("paused") or [""])[0] == "1" else ""
+                    store.set_setting("queue_paused", paused)
                 elif parts[1] == "voices" and len(parts) >= 3 and parts[2] == "delete":
                     store.delete_voice_profile((form.get("name") or [""])[0])
                 return self._redirect("/settings")
