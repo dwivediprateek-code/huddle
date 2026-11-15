@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Huddle — design preview</title>
+<style>
+:root{
+  --bg:#f6f5f1; --surface:#fff; --surface2:#fbfaf7; --ink:#161d1a; --muted:#5d6a63;
+  --line:#e7e4da; --accent:#1e7a58; --accent-soft:#e3f1ea; --ok:#1a7f3c;
+  --warn:#b45309; --bad:#b3261e; --mark:#ffe9a8;
+  --sp1:#0e7c86; --sp2:#b06d1c; --sp3:#7c5cbf; --sp4:#c24d7c;
+}
+html.dark{
+  --bg:#0e1310; --surface:#161d19; --surface2:#1c2420; --ink:#e9ece9; --muted:#96a29b;
+  --line:#262f2a; --accent:#3fbf8a; --accent-soft:rgba(63,191,138,.14);
+  --ok:#4ade80; --warn:#fbbf24; --bad:#f87171; --mark:rgba(255,233,168,.25);
+  --sp1:#3fc5cf; --sp2:#e0a45c; --sp3:#a98ef0; --sp4:#ef8ab5;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;transition:background .18s,color .18s}
+.shell{display:grid;grid-template-columns:232px 1fr;min-height:100vh}
+@media(max-width:860px){.shell{grid-template-columns:1fr}.rail{display:none}}
+.rail{background:var(--surface);border-right:1px solid var(--line);padding:18px 12px;display:flex;flex-direction:column;gap:4px;position:sticky;top:0;height:100vh}
+.logo{display:flex;align-items:center;gap:9px;font-weight:750;font-size:17px;padding:4px 10px 18px}
+.logo .dot{width:26px;height:26px;border-radius:9px;background:linear-gradient(135deg,var(--accent),#5fc99d);display:grid;place-items:center;color:#fff;font-size:13px;font-weight:800}
+.nav a{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:10px;color:var(--muted);text-decoration:none;font-weight:550;font-size:14px}
+.nav a:hover{background:var(--surface2);color:var(--ink)}
+.nav a.on{background:var(--accent-soft);color:var(--accent)}
+.nav a .cnt{margin-left:auto;background:var(--line);border-radius:99px;font-size:11px;padding:1px 7px;color:var(--ink)}
+.nav a.on .cnt{background:var(--accent);color:#fff}
+.drop{margin-top:auto;border:1.5px dashed var(--line);border-radius:14px;padding:14px;font-size:13px;color:var(--muted);text-align:center}
+.drop b{color:var(--ink)}
+.top{display:flex;gap:12px;align-items:center;padding:14px 26px;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--bg) 85%,transparent);position:sticky;top:0;backdrop-filter:blur(8px);z-index:5}
+.pill{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:8px 12px;color:var(--muted);font-size:13.5px;flex:1;max-width:420px;display:flex;gap:8px;align-items:center}
+.kbd{border:1px solid var(--line);border-radius:5px;padding:0 5px;font-size:11px;background:var(--surface2)}
+.tabs{margin-left:auto;display:flex;gap:6px}
+.tabs button{border:1px solid var(--line);background:var(--surface);color:var(--muted);border-radius:9px;padding:6px 12px;cursor:pointer;font-size:13px;font-weight:600}
+.tabs button.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+main{padding:22px 26px 60px;max-width:1060px;margin:0 auto;width:100%}
+.screen{display:none}.screen.on{display:block}
+h1{font-size:22px;margin:0 0 4px;letter-spacing:-.01em}
+.sub{color:var(--muted);font-size:13.5px}
+.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:18px 0}
+.tile{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:16px 18px;cursor:pointer;transition:transform .12s}
+.tile:hover{transform:translateY(-1px)}
+.tile .n{font-size:26px;font-weight:750;letter-spacing:-.02em}
+.tile .l{color:var(--muted);font-size:13px;font-weight:550}
+.tile .n em{font-style:normal;color:var(--bad);font-size:14px;font-weight:650}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:16px 18px;margin:14px 0}
+h3{margin:0 0 10px;font-size:15px}
+.chip{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600;padding:2px 10px;border-radius:99px;background:var(--surface2);border:1px solid var(--line);color:var(--muted)}
+.chip.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 30%,transparent);background:color-mix(in srgb,var(--ok) 9%,transparent)}
+.chip.bad{color:var(--bad)}
+.mcards{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.mcard{background:var(--surface);border:1px solid var(--line);border-left:3px solid transparent;border-radius:14px;padding:14px 16px;cursor:pointer;transition:all .12s}
+.mcard:hover{border-left-color:var(--accent);transform:translateY(-1px)}
+.mcard p{margin:6px 0 10px;color:var(--muted);font-size:13.5px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.meta{display:flex;gap:8px;align-items:center;color:var(--muted);font-size:12.5px}
+.avatars{display:flex}
+.av{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;font-size:9.5px;font-weight:750;color:#fff;border:2px solid var(--surface);margin-left:-6px}
+.av:first-child{margin-left:0}
+.s1{background:var(--sp1)}.s2{background:var(--sp2)}.s3{background:var(--sp3)}.s4{background:var(--sp4)}
+.player{position:sticky;top:64px;z-index:4;background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:12px 16px;margin:14px 0;box-shadow:0 10px 30px rgba(16,24,20,.08);display:flex;gap:14px;align-items:center}
+.pbtn{width:34px;height:34px;border-radius:50%;background:var(--accent);color:#fff;border:none;cursor:pointer;font-size:13px;display:grid;place-items:center;flex:none}
+.pbtn.sec{background:var(--surface2);color:var(--ink);border:1px solid var(--line);width:28px;height:28px;font-size:11px}
+.wave{flex:1;display:flex;align-items:center;gap:2px;height:30px}
+.wave i{flex:1;background:var(--line);border-radius:2px;min-height:2px}
+.wave i.on{background:var(--accent)}
+.tl{font-variant-numeric:tabular-nums;font-size:12px;color:var(--muted);white-space:nowrap}
+.speed{border:1px solid var(--line);background:var(--surface2);border-radius:99px;padding:3px 10px;font-size:12px;font-weight:650;cursor:pointer;color:var(--ink)}
+.mgrid{display:grid;grid-template-columns:42% 1fr;gap:14px;align-items:start}
+@media(max-width:960px){.mgrid{grid-template-columns:1fr}.tiles{grid-template-columns:1fr 1fr}}
+.pane{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:16px 18px;margin-bottom:12px}
+.tr{max-height:none;background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:8px}
+.trow{display:grid;grid-template-columns:56px 26px 1fr;gap:10px;padding:7px 10px;border-radius:10px;align-items:baseline;position:relative}
+.trow:hover{background:var(--surface2)}
+.trow.now{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}
+.trow .ts{font:12px ui-monospace,monospace;color:var(--muted);font-variant-numeric:tabular-nums;padding-top:2px}
+.trow .who{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;font-size:9px;font-weight:750;color:#fff;align-self:center}
+.trow .txt{font-size:15.5px}
+.tools{position:absolute;right:8px;top:4px;display:none;gap:2px}
+.trow:hover .tools{display:flex}
+.tools button{border:none;background:var(--surface);border:1px solid var(--line);border-radius:7px;font-size:11px;padding:2px 7px;cursor:pointer;color:var(--muted)}
+mark{background:var(--mark);border-radius:3px;padding:0 2px}
+.act{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px dashed var(--line)}
+.act:last-child{border:none}
+.cbx{width:18px;height:18px;border-radius:6px;border:1.5px solid var(--line);flex:none;margin-top:2px;display:grid;place-items:center;color:#fff;font-size:11px;cursor:pointer}
+.cbx.on{background:var(--accent);border-color:var(--accent)}
+.bar{height:8px;background:var(--surface2);border-radius:99px;flex:1;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--accent);border-radius:99px}
+.talk{display:flex;gap:10px;align-items:center;margin:7px 0;font-size:13.5px}
+.talk .who2{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;font-size:9px;font-weight:750;color:#fff}
+.bubble{max-width:75%;border-radius:16px;padding:10px 14px;font-size:14.5px}
+.q{margin-left:auto;background:var(--accent);color:#fff;border-bottom-right-radius:5px}
+.a{background:var(--surface);border:1px solid var(--line);border-bottom-left-radius:5px}
+.a .cite{display:inline-flex;margin:8px 6px 0 0;font-size:12px;color:var(--accent);background:var(--accent-soft);border-radius:99px;padding:2px 10px;cursor:pointer}
+.chat{display:flex;flex-direction:column;gap:10px;margin:14px 0}
+.askbar{position:sticky;bottom:16px;background:var(--surface);border:1px solid var(--line);border-radius:99px;padding:8px 16px;display:flex;gap:10px;box-shadow:0 10px 30px rgba(16,24,20,.10)}
+.askbar input{border:none;outline:none;flex:1;font:inherit;background:none;color:var(--ink)}
+.notice{border-left:4px solid var(--warn);background:color-mix(in srgb,var(--warn) 8%,transparent);padding:10px 14px;border-radius:10px;margin:12px 0;font-size:14px}
+.sk{background:var(--surface2);border-radius:8px;height:12px;position:relative;overflow:hidden;margin:8px 0}
+.sk::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,.5),transparent);animation:sh 1.2s infinite}
+@keyframes sh{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="rail">
+    <div class="logo"><span class="dot">H</span> Huddle</div>
+    <nav class="nav">
+      <a class="on" href="#">◷ Home</a>
+      <a href="#">▦ Meetings <span class="cnt">12</span></a>
+      <a href="#">✓ Tasks <span class="cnt">7</span></a>
+      <a href="#">✦ Ask Huddle</a>
+      <a href="#">⌕ Search</a>
+      <a href="#">⚙ Settings</a>
+    </nav>
+    <div class="drop">⬇ <b>Drop a recording</b><br>into <b>Huddle/Inbox</b> in pCloud</div>
+  </aside>
+  <div>
+    <div class="top">
+      <div class="pill">⌕ Search everything… <span class="kbd" style="margin-left:auto">⌘K</span></div>
+      <div class="tabs">
+        <button class="on" data-s="home">Home</button>
+        <button data-s="meet">Meeting</button>
+        <button data-s="ask">Ask</button>
+        <button id="themebtn">◐</button>
+      </div>
+    </div>
+    <main>
+
+    <section class="screen on" id="s-home">
+      <h1>Good evening, Prateek</h1><div class="sub">Sunday, 15 Nov · 3 recordings this week</div>
+      <div class="notice">1 action item is overdue, and a meeting failed to process. <b>Review below.</b></div>
+      <div class="tiles">
+        <div class="tile"><div class="n">3</div><div class="l">Meetings this week</div></div>
+        <div class="tile"><div class="n">7 <em>1 overdue</em></div><div class="l">Open action items</div></div>
+        <div class="tile"><div class="n">4h 12m</div><div class="l">Talk time captured</div></div>
+      </div>
+      <div class="card"><h3>Needs attention</h3>
+        <div class="act"><span class="cbx"></span><span><b>Send the updated offer letter</b> — <span class="chip bad">overdue · HR</span></span></div>
+        <div class="act"><span class="cbx"></span><span><b>Standard recording 31.mp3</b> failed: Ollama was not running. <a href="#">Retry →</a></span></div>
+      </div>
+      <div class="card"><h3>Recent meetings</h3>
+        <div class="mcards">
+          <div class="mcard" onclick="tab('meet')"><b>AI Leadership and Talent Strategy</b>
+            <p>Interview covering the candidate's experience building data infrastructure and leading AI strategy at major financial institutions, with a recommendation to advance.</p>
+            <div class="meta"><span class="chip ok">done</span> · 45 min ·
+              <span class="avatars"><span class="av s1">PD</span><span class="av s2">?</span></span> · 2:14 pm</div></div>
+          <div class="mcard"><b>Weekly Product Sync</b>
+            <p>Demo deadline moved to Friday; onboarding flow rewrite scoped; design review scheduled for Tuesday.</p>
+            <div class="meta"><span class="chip ok">done</span> · 31 min ·
+              <span class="avatars"><span class="av s3">AS</span><span class="av s1">PD</span><span class="av s4">RK</span></span> · Mon 11 am</div></div>
+          <div class="mcard"><b>Client Call — MoneyFit</b>
+            <p>Scope signed off for phase two; invoicing quarterly; risk flagged on the data-sharing clause.</p>
+            <div class="meta"><span class="chip ok">done</span> · 52 min ·
+              <span class="avatars"><span class="av s1">PD</span><span class="av s2">ML</span></span> · Thu 4 pm</div></div>
+          <div class="mcard" style="opacity:.65"><b>1:1 with Aanya</b>
+            <div class="sk" style="width:80%"></div><div class="sk" style="width:60%"></div>
+            <div class="meta"><span class="chip">Summarizing · chunk 5/8</span></div></div>
+        </div>
+      </div>
+      <div class="card"><h3>Topics this week</h3>
+        <span class="chip">hiring × 41</span> <span class="chip">onboarding × 23</span> <span class="chip">pricing × 18</span> <span class="chip">data pipeline × 9</span> <span class="chip">demo × 7</span>
+      </div>
+    </section>
+
+    <section class="screen" id="s-meet">
+      <h1>AI Leadership and Talent Strategy <span style="color:var(--muted);font-weight:400;font-size:15px">✎</span></h1>
+      <div class="sub"><span class="chip ok">done</span> 15 Nov, 2:14 pm · 45 min · English · <span class="chip">interview</span></div>
+      <div class="player">
+        <button class="pbtn">▶</button>
+        <button class="pbtn sec">↺15</button>
+        <span class="tl">32:12</span>
+        <div class="wave"><i style="height:20%"></i><i style="height:55%" class="on"></i><i style="height:30%" class="on"></i><i style="height:75%" class="on"></i><i style="height:45%" class="on"></i><i style="height:90%" class="on"></i><i style="height:60%" class="on"></i><i style="height:25%" class="on"></i><i style="height:50%"></i><i style="height:70%"></i><i style="height:35%"></i><i style="height:80%"></i><i style="height:40%"></i><i style="height:65%"></i><i style="height:15%"></i><i style="height:55%"></i><i style="height:85%"></i><i style="height:30%"></i><i style="height:45%"></i><i style="height:70%"></i></div>
+        <span class="tl">45:00</span>
+        <button class="pbtn sec">15→</button><span class="speed">1×</span>
+      </div>
+      <div class="mgrid">
+        <div>
+          <div class="pane"><h3>Summary</h3>
+            <p style="font-size:14.5px">The candidate walked through their experience building data infrastructure and leading AI strategy at Barclays and Wells Fargo. The discussion covered the move from traditional ML to generative AI, a framework for prioritizing AI initiatives, and hiring strong talent in the Indian market. The panel agreed to advance the candidate to the next round.</p></div>
+          <div class="pane"><h3>Action items</h3>
+            <div class="act"><span class="cbx on">✓</span><span style="text-decoration:line-through;opacity:.55">Share the take-home brief <b>— PD</b></span></div>
+            <div class="act"><span class="cbx"></span><span>Notify talent acquisition partners <b>— HR</b> <span class="chip bad">overdue</span></span></div>
+          </div>
+          <div class="pane"><h3>Talk time</h3>
+            <div class="talk"><span class="who2 s1">P1</span><span style="width:60px">You</span><div class="bar"><i style="width:62%"></i></div><span style="color:var(--muted)">62%</span></div>
+            <div class="talk"><span class="who2 s2">P2</span><span style="width:60px">Candidate</span><div class="bar"><i style="width:38%"></i></div><span style="color:var(--muted)">38%</span></div></div>
+        </div>
+        <div class="tr">
+          <div class="trow"><span class="ts">00:00:04</span><span class="who s1">P1</span><span class="txt">Thanks for making the time today. Shall we start with your current role?</span>
+            <span class="tools"><button>✂</button><button>¶</button></span></div>
+          <div class="trow"><span class="ts">00:00:19</span><span class="who s2">P2</span><span class="txt">Sure. I lead the data platform team — we run the <mark>pipelines</mark> for all of group risk.</span>
+            <span class="tools"><button>✂</button><button>¶</button></span></div>
+          <div class="trow now"><span class="ts">00:00:41</span><span class="who s2">P2</span><span class="txt">Over the last two years we moved from classic <mark>ML</mark> scoring to generative AI for the analyst tooling.</span>
+            <span class="tools"><button>✂</button><button>¶</button></span></div>
+          <div class="trow"><span class="ts">00:01:05</span><span class="who s1">P1</span><span class="txt">What did that transition cost you, and what would you do differently?</span>
+            <span class="tools"><button>✂</button><button>¶</button></span></div>
+          <div class="trow"><span class="ts">00:01:22</span><span class="who s2">P2</span><span class="txt">Honest answer: we underestimated <mark>change management</mark>. The tech was the easy part.</span>
+            <span class="tools"><button>✂</button><button>¶</button></span></div>
+          <div style="text-align:center;padding:6px;color:var(--muted);font-size:12px">986 lines · click one to jump there</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="screen" id="s-ask">
+      <h1>Ask Huddle</h1><div class="sub">Answers come only from your transcripts, with citations.</div>
+      <div class="chat">
+        <div class="bubble q">What did we decide about the demo deadline?</div>
+        <div class="bubble a">The demo deadline moved to <b>Friday</b> in the Weekly Product Sync, because onboarding needs one more day of polish.<br>
+          <span class="cite">▦ Weekly Product Sync, 00:18:42</span><span class="cite">▦ Weekly Product Sync, 00:19:05</span></div>
+        <div class="bubble q">Who owns the onboarding rewrite?</div>
+        <div class="bubble a">Rekha owns the onboarding flow rewrite; she flagged design review as the blocker.<br>
+          <span class="cite">▦ Weekly Product Sync, 00:22:10</span></div>
+      </div>
+      <div class="askbar"><input placeholder="Ask about any meeting…"><button class="pbtn" style="width:30px;height:30px;font-size:11px">↑</button></div>
+    </section>
+
+    </main>
+  </div>
+</div>
+<script>
+function tab(s){
+  document.querySelectorAll('.screen').forEach(x=>x.classList.remove('on'));
+  document.getElementById('s-'+s).classList.add('on');
+  document.querySelectorAll('.tabs button[data-s]').forEach(b=>b.classList.toggle('on',b.dataset.s===s));
+}
+document.querySelectorAll('.tabs button[data-s]').forEach(b=>b.addEventListener('click',()=>tab(b.dataset.s)));
+document.getElementById('themebtn').addEventListener('click',()=>document.documentElement.classList.toggle('dark'));
+</script>
+</body>
+</html>
