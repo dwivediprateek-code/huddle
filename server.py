@@ -75,6 +75,11 @@ def person_tag(name):
     return f"<span class='ptag {cls}'>{esc(name)}</span>"
 
 
+def plain(text):
+    """Prose for previews: no bold markers, no markup."""
+    return re.sub(r"\*\*", "", text or "")
+
+
 def decorate(text, people=None):
     """Escape, then render **bold** and colour known people's names."""
     s = esc(text or "")
@@ -228,7 +233,7 @@ def page_home():
             if m["status"] == "error":
                 inner = f"<p class='errline'>Processing failed — {esc((m['error'] or 'no details')[:140])}</p>"
             else:
-                inner = f"<p>{esc((m['summary'] or '')[:220])}</p>"
+                inner = f"<p>{esc(plain(m['summary'])[:220])}</p>"
             meta = (f"<span class='meta'><span class='chip {'ok' if m['status']=='done' else 'bad'}'>"
                     f"{m['status']}</span>"
                     + (f" · {int(m['duration']//60)} min" if m["duration"] else "")
@@ -410,7 +415,7 @@ def page_search(qs):
             body = head + "".join(
                 f"<div class='mcard' onclick=\"location.href='/meeting/{h['id']}'\"><b>{esc(h['title']) or 'Meeting'}</b> "
                 f"<span class='chip'>{h['kind']}</span> <small class='muted'>{esc(h['created'][:16])}</small>"
-                f"<p>…{esc(h['snippet'])}…</p></div>" for h in hits)
+                f"<p>…{esc(plain(h['snippet']))}…</p></div>" for h in hits)
         else:
             body = head + empty_state("⌕", "Nothing found",
                                       "Try another wording — search looks inside transcripts, decisions, questions, and action items.")
