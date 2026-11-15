@@ -254,6 +254,38 @@ def page_tasks(f="open"):
     return page_shell(body, nav="tasks")
 
 
+STOP = {"what", "did", "we", "the", "about", "was", "were", "have", "has", "who", "when",
+        "where", "why", "how", "and", "for", "with", "that", "this", "from", "our", "you",
+        "your", "they", "them", "there", "their", "are", "is", "to", "of", "in", "on", "it",
+        "be", "any", "can", "should", "would", "could", "do", "does", "say", "said", "tell",
+        "me", "us", "my", "i", "a", "an", "at", "by", "or", "not", "no", "yes", "get", "got"}
+
+
+def question_keywords(q):
+    words = re.findall(r"[a-zA-Z0-9]+", q.lower())
+    return [w for w in words if len(w) > 2 and w not in STOP][:8]
+
+
+def ask_search(q, limit=60):
+    """Find transcript lines matching any keyword, ranked by how many keywords hit."""
+    kws = question_keywords(q)
+    if not kws:
+        return []
+    clauses = " or ".join(["l.text like ?"] * len(kws))
+    rows = store.all_rows(
+        f"select m.id, m.title, l.start, l.text from transcript_lines l"
+        f" join meetings m on m.id = l.meeting_id"
+        f" where ({clauses}) and m.status='done' order by m.id desc limit 400",
+        tuple(f"%{k}%" for k in kws))
+    scored = []
+    for r in rows:
+        low = r["text"].lower()
+        score = sum(1 for k in kws if k in low)
+        scored.append((score, r))
+    scored.sort(key=lambda x: -x[0])
+    return [r for _, r in scored[:limit]]
+
+
 def page_ask(qs):
     q = (qs.get("q", [""])[0] or "").strip()
     form = ("<form action='/ask' method='get' class='askbar'><input type='search' name='q' "
@@ -266,11 +298,7 @@ def page_ask(qs):
     if not summarize.ollama_ok(WATCHER.llm_model):
         chat.append("<div class='bubble a'>Ollama is not answering right now, so Huddle cannot answer. Start Ollama and ask again.</div>")
     else:
-        like = f"%{q}%"
-        rows = store.all_rows(
-            "select m.id, m.title, l.start, l.text from transcript_lines l"
-            " join meetings m on m.id = l.meeting_id"
-            " where l.text like ? and m.status='done' order by m.id desc limit 60", (like,))
+        rows = ask_search(q)
         excerpts, by_title = [], {}
         for r in rows:
             title = r["title"] or "Meeting"

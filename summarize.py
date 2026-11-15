@@ -22,15 +22,19 @@ Transcript part:
 {body}"""
 
 
-def _chat(model, prompt):
-    body = json.dumps({
-        "model": model, "prompt": prompt, "stream": False, "format": "json",
+def _chat(model, prompt, json_mode=True, num_predict=None):
+    body = {
+        "model": model, "prompt": prompt, "stream": False,
         "options": {"temperature": 0.2},
-    }).encode()
+    }
+    if json_mode:
+        body["format"] = "json"
+    if num_predict:
+        body["options"]["num_predict"] = num_predict
     req = urllib.request.Request(
-        OLLAMA_URL + "/api/generate", data=body,
+        OLLAMA_URL + "/api/generate", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=600) as resp:
+    with urllib.request.urlopen(req, timeout=300) as resp:
         out = json.loads(resp.read())
     return out.get("response") or ""
 
@@ -152,7 +156,7 @@ def summarize(transcript, model, known_people=None, style=""):
     return _merge(partials, model)
 
 
-ASK_PROMPT = """You answer questions about meetings using ONLY the transcript excerpts below. Every claim must come from the excerpts. When an excerpt supports your answer, cite it inline as [Meeting title, HH:MM:SS]. If the excerpts do not contain the answer, say what is missing. Keep the answer under 200 words.
+ASK_PROMPT = """You answer questions about meetings using ONLY the transcript excerpts below. Every claim must come from the excerpts. When an excerpt supports your answer, cite it inline as [Meeting title, HH:MM:SS]. If the excerpts do not contain the answer, say what is missing. Answer in at most four sentences, plain text.
 Question: {question}
 Transcript excerpts:
 {body}"""
@@ -160,8 +164,9 @@ Transcript excerpts:
 
 def answer(question, excerpts, model):
     """Ask Huddle: one Ollama call over search-found excerpts."""
-    body = "\n\n".join(excerpts)[:30000]
-    text = _chat(model, ASK_PROMPT.format(question=question, body=body))
+    body = "\n\n".join(excerpts)[:12000]
+    text = _chat(model, ASK_PROMPT.format(question=question, body=body),
+                 json_mode=False, num_predict=400)
     return text.strip()
 
 
