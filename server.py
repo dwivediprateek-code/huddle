@@ -99,13 +99,18 @@ def people_for(meeting_id):
     return sorted(names)
 
 
-def paragraphs(text, per=3):
-    """Split prose into readable paragraphs of ~`per` sentences."""
+def paragraphs(text, per=4):
+    """Split prose into readable paragraphs, honouring explicit blank-line breaks."""
     text = (text or "").strip()
     if not text:
         return []
-    sentences = re.split(r"(?<=[.!?])\s+", text)
-    return [" ".join(sentences[i:i + per]) for i in range(0, len(sentences), per)]
+    blocks = re.split(r"\n\s*\n", text) if "\n\n" in text else [text]
+    out = []
+    for block in blocks:
+        block = " ".join(block.split())
+        sentences = re.split(r"(?<=[.!?])\s+", block)
+        out.extend(" ".join(sentences[i:i + per]) for i in range(0, len(sentences), per))
+    return out
 
 
 def summary_html(text, people=None):

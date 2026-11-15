@@ -13,7 +13,7 @@ CHUNK_CHARS = 6000  # ~1.5k tokens per chunk, well inside a 12b model's context
 PROMPT = """You are an expert meeting analyst building a permanent record for someone who was not there. Read this part of a transcript and answer in JSON only, no markdown fences, with these keys:
 title: a specific working title for the meeting (6 words or fewer), or null for a fragment
 headline: one sentence capturing the most important outcome or statement in this part, or null
-summary: 2-3 sentences: what was said, what was concluded, why it matters
+summary: 3-5 sentences: what was said, what was concluded, why it matters, grounded in specifics
 insights: up to 2 observations that add interpretation beyond the facts — patterns, risks, implications, strengths or concerns — each grounded in the text
 notes: up to 12 short factual notes; include exact names, numbers, dates, roles, technologies and outcomes. Prefer conclusions over mentions.
 decisions: list of strings, decisions that were made
@@ -63,8 +63,8 @@ def _merge(partials, model, style=""):
     prompt_tpl = """You are writing the permanent record of a meeting for someone who was not there. Below are detailed notes extracted from consecutive parts of one transcript. Merge them into one final JSON object with these keys:
 title: specific and descriptive, at most 6 words, never generic like "discussion" or "meeting"
 headline: one sentence that captures the single most important outcome
-summary: one paragraph of 3-5 sentences: what happened, what was decided, why it matters. Wrap the most important phrase in each sentence in **double asterisks**.
-insights: 3-5 bullets of genuine synthesis — patterns, risks, implications, strengths or concerns, and what they mean next. Each must add interpretation beyond the summary; never restate it.
+summary: a thorough brief of 250-400 words in 3-4 paragraphs separated by blank lines: (1) context — who was involved, the purpose and setting; (2) the discussion in detail — the substance, arguments, trade-offs, examples and numbers actually mentioned; (3) decisions and their reasoning — what was agreed and why, including dissenting views; (4) implications and next steps. Wrap the most important phrase in each paragraph in **double asterisks**. Write flowing prose, not bullet lists.
+insights: 4-6 bullets of genuine synthesis — patterns, risks, implications, strengths or concerns, and what they mean next. Each must add interpretation beyond the summary; never restate it.
 decisions: list of strings, decisions that were made
 action_items: list of objects with keys "task", "owner", "due" (YYYY-MM-DD or empty). Merge duplicates, keep owners exact.
 open_questions: list of strings
