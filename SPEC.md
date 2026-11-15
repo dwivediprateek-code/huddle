@@ -25,7 +25,9 @@ Every meeting goes through the same five steps. Each step writes its progress in
 2. **Transcribe.** faster-whisper (model configurable, default `small`, language auto-detected) produces segments with start and end times.
 3. **Label speakers.** When `HF_TOKEN` is set, WhisperX/pyannote attaches a speaker label to each segment and turns "Speaker 0" into "Speaker 1", "Speaker 2". Without the token the transcript is one flowing voice with timestamps. A settings page control re-runs labeling on an old meeting once a token is added.
 4. **Summarize.** The transcript is split into chunks that fit the model context. `gemma4:12b` in Ollama summarizes each chunk, and a second call merges those into one result returned as JSON: title, one-paragraph summary, decisions made, action items each with task, owner, and due date, open questions, and topic tags. JSON is parsed defensively; a malformed answer is retried once, then the raw text is kept as the summary. One Ollama call runs at a time, like Personal Poster.
-5. **Deliver.** The meeting, its action items, and the transcript are saved in SQLite. The three markdown files are written into the pCloud meeting folder. The original recording moves to Archive.
+5. **Deliver.** The meeting, its action items, and the transcript are saved in SQLite (with an FTS5 index for search). The three markdown files are written into the pCloud meeting folder. The original recording moves to Archive.
+
+Owners on action items are matched against a people list, so "hr" and "HR" are one person everywhere. Topic trackers and custom vocabulary are set on the Settings page. A meeting template (general, interview, 1:1, client call, standup) shapes the summary prompt. A nightly job snapshots the database into `Huddle/Backups`, and a Monday-morning job writes the weekly digest.
 
 ## What a meeting page shows
 
@@ -43,10 +45,12 @@ Every meeting goes through the same five steps. Each step writes its progress in
 
 | Page | Address | What it is for |
 | --- | --- | --- |
-| Meetings | `/` | Every meeting, newest first, with status chips for the ones still processing. Inbox status and the pending count. |
-| Meeting | `/meeting/<id>` | Everything listed above for one meeting. |
-| Search | `/search?q=` | Full-text search across titles, summaries, and transcripts. |
-| Settings | `/settings` | Watch folder paths and what exists, model names, HF token present or missing, Ollama reachable, re-label button, failed jobs with retry. |
+| Meetings | `/` | Every meeting, newest first, with status chips for the ones still processing. Inbox status, pending count, and topic counts for the week. |
+| Meeting | `/meeting/<id>` | Two panes: summary, decisions, action items, talk-time bars, clips, and events on the left; the recording player with a click-to-jump transcript on the right. Click a speaker to name them, click ✎ to rename the meeting, click ✂ on two transcript lines to cut a soundbite. |
+| Tasks | `/tasks` | Every open action item across all meetings, grouped by owner with overdue first. Click a name to rename the person everywhere. |
+| Ask | `/ask` | Ask a question about all meetings; the answer cites the transcript excerpts it used. |
+| Search | `/search?q=&kind=` | Search everything, transcripts, decisions, questions, or action items. |
+| Settings | `/settings` | Watch folder paths and what exists, model names, HF token state, meeting templates, topic trackers, custom vocabulary, disk health, recent activity, failed jobs with retry. |
 
 ## Storage
 
@@ -87,8 +91,7 @@ The server works without the ML libraries installed: pages render, the watcher f
 
 ## Not yet built (later work)
 
-- Speaker renaming in the browser ("Speaker 1" → "Priya") applied across the transcript.
-- A weekly digest of all action items still open.
-- Export to PDF.
+- Speaker renaming across meetings by voice (renames are per meeting today).
+- Push tasks to Jira/Asana/Trello.
 - Live recording from the browser microphone.
 - Multi-workspace support.

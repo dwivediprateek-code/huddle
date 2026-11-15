@@ -755,6 +755,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     port = int(env("HUDDLE_PORT", "8010"))
     store.init()
+    store.fts_rebuild()
     WATCHER.ensure_folders()
     WATCHER.start()
     # Any meetings stuck "working" from a previous run are marked so the UI is honest.
