@@ -10,14 +10,17 @@ log = logging.getLogger("huddle")
 OLLAMA_URL = os.environ.get("HUDDLE_OLLAMA_URL", "http://127.0.0.1:11434")
 CHUNK_CHARS = 6000  # ~1.5k tokens per chunk, well inside a 12b model's context
 
-PROMPT = """You are a meticulous meeting note taker. Read this part of a meeting transcript and answer in JSON only, no markdown fences, with these keys:
-title: a short meeting title (5 words or fewer), or null if this is only a fragment
-summary: 2-4 sentences on what was discussed and decided. Wrap the single most important phrase in each sentence in **double asterisks** (names, numbers, dates, decisions).
+PROMPT = """You are an expert meeting analyst building a permanent record for someone who was not there. Read this part of a transcript and answer in JSON only, no markdown fences, with these keys:
+headline: one sentence capturing the most important outcome or statement in this part, or null
+summary: 2-3 sentences: what was said, what was concluded, why it matters
+insights: up to 2 observations that add interpretation beyond the facts — patterns, risks, implications, strengths or concerns — each grounded in the text
+notes: up to 12 short factual notes; include exact names, numbers, dates, roles, technologies and outcomes. Prefer conclusions over mentions.
 decisions: list of strings, decisions that were made
-action_items: list of objects with keys "task" (a concrete verb-first task, not "someone should…"), "owner" (a person's name or role; use the exact names from the known-people list when the speaker matches), "due" (a date as YYYY-MM-DD, or empty)
+action_items: list of objects with keys "task" (concrete and verb-first, never "someone should…"), "owner" (a person's name or role; use the exact spellings from known people), "due" (YYYY-MM-DD or empty)
 open_questions: list of strings, questions left unanswered or follow-ups raised
+quotes: up to 2 short verbatim quotes that capture something important, each with its timestamp if one appears in the text
 topics: up to 6 short topic tags
-Known people (use these exact spellings for owners): {people}
+Known people (use these exact spellings): {people}
 Transcript part:
 {body}"""
 
@@ -54,14 +57,23 @@ def _parse(text):
     return data
 
 
-def _merge(partials, model):
-    prompt = """You are a meeting note taker. Below are notes extracted from consecutive parts of one meeting transcript. Merge them into one final JSON object with these keys:
-title (5 words or fewer), summary (one paragraph, with the key phrase in each sentence wrapped in **double asterisks**), decisions (list of strings),
-action_items (list of objects with keys "task", "owner", "due" — merge duplicates),
-open_questions (list of strings), topics (up to 6 short tags).
-Answer in JSON only, no markdown fences.
+def _merge(partials, model, style=""):
+    style_line = (STYLES.get(style) or style or "").strip()
+    prompt = """You are writing the permanent record of a meeting for someone who was not there. Below are detailed notes extracted from consecutive parts of one transcript. Merge them into one final JSON object with these keys:
+title: specific and descriptive, at most 6 words, never generic like "discussion" or "meeting"
+headline: one sentence that captures the single most important outcome
+summary: one paragraph of 3-5 sentences: what happened, what was decided, why it matters. Wrap the most important phrase in each sentence in **double asterisks**.
+insights: 3-5 bullets of genuine synthesis — patterns, risks, implications, strengths or concerns, and what they mean next. Each must add interpretation beyond the summary; never restate it.
+decisions: list of strings, decisions that were made
+action_items: list of objects with keys "task", "owner", "due" (YYYY-MM-DD or empty). Merge duplicates, keep owners exact.
+open_questions: list of strings
+quotes: up to 3 notable verbatim quotes
+topics: up to 6 short tags
+Rules: be specific — keep names, numbers, dates, technologies. Never write "discussed X" without its conclusion. No filler, no hedging, no invented facts. JSON only, no markdown fences.
 Notes:
 {body}""".format(body=json.dumps(partials, ensure_ascii=False)[:40000])
+    if style_line:
+        prompt += "\nContext: " + style_line
     try:
         data = _parse(_chat(model, prompt))
     except Exception:
@@ -70,14 +82,16 @@ Notes:
 
 
 def _merge_naive(partials):
-    merged = {"title": "", "summary": "", "decisions": [], "action_items": [],
-              "open_questions": [], "topics": []}
+    merged = {"title": "", "headline": "", "summary": "", "insights": [], "decisions": [],
+              "action_items": [], "open_questions": [], "topics": [], "quotes": []}
     seen_tasks = set()
     for p in partials:
         if not merged["title"]:
             merged["title"] = p.get("title") or ""
+        if not merged["headline"]:
+            merged["headline"] = p.get("headline") or ""
         merged["summary"] = (merged["summary"] + " " + (p.get("summary") or "")).strip()
-        for k in ("decisions", "open_questions", "topics"):
+        for k in ("decisions", "open_questions", "topics", "insights", "quotes"):
             for v in p.get(k) or []:
                 if v and v not in merged[k]:
                     merged[k].append(v)
@@ -87,6 +101,8 @@ def _merge_naive(partials):
                 seen_tasks.add(key)
                 merged["action_items"].append(item)
     merged["topics"] = merged["topics"][:6]
+    merged["insights"] = merged["insights"][:5]
+    merged["quotes"] = merged["quotes"][:3]
     return normalize(merged)
 
 
@@ -94,7 +110,10 @@ def normalize(data):
     """Coerce whatever the model returned into safe shapes."""
     out = {}
     out["title"] = str(data.get("title") or "").strip()[:120]
+    out["headline"] = str(data.get("headline") or "").strip()[:300]
     out["summary"] = str(data.get("summary") or "").strip()
+    out["insights"] = [str(d).strip() for d in (data.get("insights") or []) if str(d).strip()][:5]
+    out["quotes"] = [str(d).strip() for d in (data.get("quotes") or []) if str(d).strip()][:3]
     out["decisions"] = [str(d).strip() for d in (data.get("decisions") or []) if str(d).strip()]
     out["open_questions"] = [str(d).strip() for d in (data.get("open_questions") or []) if str(d).strip()]
     topics = []
@@ -151,9 +170,7 @@ def summarize(transcript, model, known_people=None, style=""):
         log.info("summarized chunk %d/%d", i + 1, len(chunks))
     if not partials:
         raise RuntimeError("the model could not produce a usable summary")
-    if len(chunks) == 1:
-        return normalize(partials[0])
-    return _merge(partials, model)
+    return _merge(partials, model, style)
 
 
 ASK_PROMPT = """You answer questions about meetings using ONLY the transcript excerpts below. Every claim must come from the excerpts. When an excerpt supports your answer, cite it inline as [Meeting title, HH:MM:SS]. If the excerpts do not contain the answer, say what is missing. Answer in at most four sentences, plain text.

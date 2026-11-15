@@ -341,9 +341,17 @@ class Watcher:
             f.write(f"# {result.get('title') or 'Meeting'}\n\n")
             if meta_bits:
                 f.write("  \n".join(meta_bits) + "\n\n")
+            if result.get("headline"):
+                f.write(f"> {result['headline']}\n\n")
             f.write("## Summary\n\n")
             f.write("\n\n".join(wrap(p) for p in summary_ps) if summary_ps else "_Not ready._")
-            f.write("\n\n## Decisions\n\n")
+            f.write("\n\n")
+            if result.get("insights"):
+                f.write("## Key insights\n\n")
+                for i in result["insights"]:
+                    f.write(f"- {i}\n")
+                f.write("\n")
+            f.write("## Decisions\n\n")
             for d in result.get("decisions") or []:
                 f.write(f"- {d}\n")
             if not result.get("decisions"):
@@ -353,6 +361,10 @@ class Watcher:
                 f.write(f"- {d}\n")
             if not result.get("open_questions"):
                 f.write("_None recorded._\n")
+            if result.get("quotes"):
+                f.write("\n## In their words\n\n")
+                for q in result["quotes"]:
+                    f.write(f"> {q}\n\n")
             topics = result.get("topics") or []
             if topics:
                 f.write("\n## Topics\n\n" + " ".join(f"`{t}`" for t in topics) + "\n")
@@ -405,6 +417,9 @@ class Watcher:
             store.run("update meetings set transcript_text=? where id=?", (text, meeting_id))
             m["transcript_text"] = text
         result = {"title": m["title"], "summary": m["summary"],
+                  "headline": m["headline"] if "headline" in m.keys() else "",
+                  "insights": json.loads(m["insights"]) if m["insights"] else [],
+                  "quotes": json.loads(m["quotes"]) if m["quotes"] else [],
                   "decisions": json.loads(m["decisions"]), "open_questions": json.loads(m["open_questions"]),
                   "topics": json.loads(m["topics"]), "transcript_text": m["transcript_text"]}
         self.write_markdown(meeting_id, result)

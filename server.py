@@ -433,6 +433,9 @@ def page_meeting(mid):
     decisions = json.loads(m["decisions"])
     questions = json.loads(m["open_questions"])
     topics = json.loads(m["topics"])
+    insights = json.loads(m["insights"]) if m["insights"] else []
+    quotes = json.loads(m["quotes"]) if m["quotes"] else []
+    headline = m["headline"] or ""
     topic_list = [t for t in store.get_setting("topics", "").split(",") if t.strip()]
     can_play = WATCHER.recording_path(mid) is not None
 
@@ -504,9 +507,11 @@ def page_meeting(mid):
         if not acts:
             act_html = "<p class='muted'>No action items were found.</p>"
         left = f"""
-<div class="pane summary-pane"><h3>Summary</h3><div class="summary">{summary_html(m['summary'], people)}</div></div>
+<div class="pane summary-pane"><h3>Summary</h3>{f'<p class="headline">{decorate(headline, people)}</p>' if headline else ''}<div class="summary">{summary_html(m['summary'], people)}</div></div>
+{('<div class="pane"><h3>Key insights</h3>' + icon_list(insights, '◈', 'insights', people) + '</div>') if insights else ''}
 {('<div class="pane"><h3>Decisions</h3>' + icon_list(decisions, '✓', 'decisions', people) + '</div>') if decisions else ''}
 {('<div class="pane"><h3>Open questions</h3>' + icon_list(questions, '?', 'questions', people) + '</div>') if questions else ''}
+{('<div class="pane"><h3>In their words</h3>' + ''.join(f'<blockquote class="quote">{decorate(q, people)}</blockquote>' for q in quotes) + '</div>') if quotes else ''}
 <div class="pane"><h3>Action items</h3>{act_html}</div>
 {talk_html}
 {clips_html}"""
@@ -1024,6 +1029,10 @@ strong{{font-weight:700}}
 .ptag{{border-radius:5px;padding:0 4px;font-weight:650;background:color-mix(in srgb,currentColor 10%,transparent);white-space:nowrap}}
 .ptag.sp0{{color:var(--sp0)}}.ptag.sp1{{color:var(--sp1)}}.ptag.sp2{{color:var(--sp2)}}.ptag.sp3{{color:var(--sp3)}}
 .ptag.sp4{{color:var(--sp4)}}.ptag.sp5{{color:var(--sp5)}}.ptag.sp6{{color:var(--sp6)}}.ptag.sp7{{color:var(--sp7)}}
+.headline{{font-size:16px;font-weight:600;line-height:1.55;color:var(--ink);margin:0 0 14px;padding:10px 14px;background:var(--accent-soft);border-radius:10px}}
+.insights .ico{{background:var(--surface2);color:var(--accent);border:1px solid var(--line);font-size:10px}}
+blockquote.quote{{margin:10px 0;padding:8px 14px;border-left:3px solid var(--accent);background:var(--surface2);border-radius:0 10px 10px 0;font-size:14.5px;color:var(--ink)}}
+blockquote.quote:last-child{{margin-bottom:0}}
 .owner-head{{display:flex;gap:10px;align-items:center;justify-content:space-between;position:sticky;top:58px;background:var(--surface);z-index:2;padding-bottom:6px;border-bottom:1px solid var(--line);margin-bottom:4px}}
 .owner{{cursor:pointer;display:inline-flex;gap:8px;align-items:center;border-radius:8px;padding:2px 6px}}
 .owner:hover{{background:var(--accent-soft)}}
