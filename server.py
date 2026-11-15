@@ -1143,8 +1143,9 @@ def main():
     WATCHER.start()
     # Any meetings stuck "working" from a previous run are marked so the UI is honest.
     store.run("update meetings set status='error', error='Interrupted by a restart' where status in ('queued','working')")
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    log.info("Huddle listening on http://localhost:%d — watching %s", port, WATCHER.watch_dir)
+    server = ThreadingHTTPServer((env("HUDDLE_BIND", "0.0.0.0"), port), Handler)
+    log.info("Huddle listening on http://%s:%d — watching %s",
+             env("HUDDLE_BIND", "0.0.0.0"), port, WATCHER.watch_dir)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
