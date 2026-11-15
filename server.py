@@ -452,6 +452,7 @@ def page_meeting(mid):
     questions = json.loads(m["open_questions"])
     topics = json.loads(m["topics"])
     insights = json.loads(m["insights"]) if m["insights"] else []
+    detailed_notes = json.loads(m["detailed_notes"]) if m["detailed_notes"] else []
     quotes = json.loads(m["quotes"]) if m["quotes"] else []
     headline = m["headline"] or ""
     topic_list = [t for t in store.get_setting("topics", "").split(",") if t.strip()]
@@ -527,6 +528,7 @@ def page_meeting(mid):
         left = f"""
 <div class="pane summary-pane"><h3>Summary</h3>{f'<p class="headline">{decorate(headline, people)}</p>' if headline else ''}<div class="summary">{summary_html(m['summary'], people)}</div></div>
 {('<div class="pane"><h3>Key insights</h3>' + icon_list(insights, '◈', 'insights', people) + '</div>') if insights else ''}
+{('<div class="pane"><h3>Detailed notes</h3><ul class="notes">' + ''.join(f'<li>{decorate(n, people)}</li>' for n in detailed_notes) + '</ul></div>') if detailed_notes else ''}
 {('<div class="pane"><h3>Decisions</h3>' + icon_list(decisions, '✓', 'decisions', people) + '</div>') if decisions else ''}
 {('<div class="pane"><h3>Open questions</h3>' + icon_list(questions, '?', 'questions', people) + '</div>') if questions else ''}
 {('<div class="pane"><h3>In their words</h3>' + ''.join(f'<blockquote class="quote">{decorate(q, people)}</blockquote>' for q in quotes) + '</div>') if quotes else ''}
@@ -1051,6 +1053,9 @@ strong{{font-weight:700}}
 .insights .ico{{background:var(--surface2);color:var(--accent);border:1px solid var(--line);font-size:10px}}
 blockquote.quote{{margin:10px 0;padding:8px 14px;border-left:3px solid var(--accent);background:var(--surface2);border-radius:0 10px 10px 0;font-size:14.5px;color:var(--ink)}}
 blockquote.quote:last-child{{margin-bottom:0}}
+ul.notes{{margin:0;padding-left:18px}}
+ul.notes li{{margin:0 0 8px;font-size:14px;line-height:1.6}}
+ul.notes li::marker{{color:var(--accent)}}
 .owner-head{{display:flex;gap:10px;align-items:center;justify-content:space-between;position:sticky;top:58px;background:var(--surface);z-index:2;padding-bottom:6px;border-bottom:1px solid var(--line);margin-bottom:4px}}
 .owner{{cursor:pointer;display:inline-flex;gap:8px;align-items:center;border-radius:8px;padding:2px 6px}}
 .owner:hover{{background:var(--accent-soft)}}

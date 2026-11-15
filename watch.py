@@ -357,6 +357,11 @@ class Watcher:
                 for i in result["insights"]:
                     f.write(f"- {i}\n")
                 f.write("\n")
+            if result.get("detailed_notes"):
+                f.write("## Detailed notes\n\n")
+                for n in result["detailed_notes"]:
+                    f.write(f"- {n}\n")
+                f.write("\n")
             f.write("## Decisions\n\n")
             for d in result.get("decisions") or []:
                 f.write(f"- {d}\n")
@@ -425,6 +430,7 @@ class Watcher:
         result = {"title": m["title"], "summary": m["summary"],
                   "headline": m["headline"] if "headline" in m.keys() else "",
                   "insights": json.loads(m["insights"]) if m["insights"] else [],
+                  "detailed_notes": json.loads(m["detailed_notes"]) if m["detailed_notes"] else [],
                   "quotes": json.loads(m["quotes"]) if m["quotes"] else [],
                   "decisions": json.loads(m["decisions"]), "open_questions": json.loads(m["open_questions"]),
                   "topics": json.loads(m["topics"]), "transcript_text": m["transcript_text"]}

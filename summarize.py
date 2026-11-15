@@ -14,7 +14,7 @@ PROMPT = """You are an expert meeting analyst building a permanent record for so
 title: a specific working title for the meeting (6 words or fewer), or null for a fragment
 headline: one sentence capturing the most important outcome or statement in this part, or null
 summary: 3-5 sentences: what was said, what was concluded, why it matters, grounded in specificsinsights: up to 2 observations that add interpretation beyond the facts — patterns, risks, implications, strengths or concerns — each grounded in the text
-notes: up to 12 short factual notes; include exact names, numbers, dates, roles, technologies and outcomes. Prefer conclusions over mentions.
+notes: up to 15 short factual notes; include EVERY substantive point, with exact names, numbers, dates, roles, technologies and outcomes. Prefer conclusions over mentions. Do not omit anything material.
 decisions: list of strings, decisions that were made
 action_items: list of objects with keys "task" (concrete and verb-first, never "someone should…"), "owner" (a person's name or role; use the exact spellings from known people), "due" (YYYY-MM-DD or empty)
 open_questions: list of strings, questions left unanswered or follow-ups raised
@@ -63,6 +63,7 @@ def _merge(partials, model, style=""):
 title: specific and descriptive, at most 6 words, never generic like "discussion" or "meeting"
 headline: one sentence that captures the single most important outcome
 summary: a thorough brief of 500-700 words in 4-5 paragraphs separated by blank lines: (1) context — who was involved, the purpose and setting; (2) the discussion in detail — the substance, arguments, trade-offs, examples and numbers actually mentioned; (3) decisions and their reasoning — what was agreed and why, including dissenting views; (4) implications, risks and open issues; (5) next steps and what to watch. Wrap the most important phrase in each paragraph in **double asterisks**. Write flowing prose, not bullet lists — the reader was not there and should be able to brief someone else after reading this.
+detailed_notes: a complete, ordered record of everything substantive discussed — one entry per point, 15-30 entries. Prefix each with its topic, like "Pricing — the team agreed X because Y". Cover every topic and argument in the notes above; do not summarise away detail, do not repeat the same point twice.
 insights: 4-6 bullets of genuine synthesis — patterns, risks, implications, strengths or concerns, and what they mean next. Each must add interpretation beyond the summary; never restate it.
 decisions: list of strings, decisions that were made
 action_items: list of objects with keys "task", "owner", "due" (YYYY-MM-DD or empty). Merge duplicates, keep owners exact.
@@ -90,8 +91,9 @@ Notes:
 
 
 def _merge_naive(partials):
-    merged = {"title": "", "headline": "", "summary": "", "insights": [], "decisions": [],
-              "action_items": [], "open_questions": [], "topics": [], "quotes": [], "notes": []}
+    merged = {"title": "", "headline": "", "summary": "", "insights": [], "detailed_notes": [],
+              "decisions": [], "action_items": [], "open_questions": [], "topics": [],
+              "quotes": [], "notes": []}
     seen_tasks = set()
     for p in partials:
         if not merged["title"]:
@@ -112,6 +114,7 @@ def _merge_naive(partials):
     merged["topics"] = merged["topics"][:6]
     merged["insights"] = merged["insights"][:5]
     merged["quotes"] = merged["quotes"][:3]
+    merged["detailed_notes"] = merged["detailed_notes"] or merged["notes"][:30]
     if not merged["summary"]:
         merged["summary"] = " ".join(merged["notes"][:8])
     if not merged["title"]:
@@ -131,6 +134,8 @@ def normalize(data):
     if not out["title"]:
         out["title"] = (out["headline"] or out["summary"])[:60].strip(" .")
     out["insights"] = [str(d).strip() for d in (data.get("insights") or []) if str(d).strip()][:5]
+    out["detailed_notes"] = [str(d).strip() for d in (data.get("detailed_notes") or [])
+                             if str(d).strip()][:40]
     out["quotes"] = [str(d).strip() for d in (data.get("quotes") or []) if str(d).strip()][:3]
     out["decisions"] = [str(d).strip() for d in (data.get("decisions") or []) if str(d).strip()]
     out["open_questions"] = [str(d).strip() for d in (data.get("open_questions") or []) if str(d).strip()]
