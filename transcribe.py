@@ -135,9 +135,16 @@ def speaker_embeddings(wav, segments, max_seconds=60):
 
         model = EMBED_CACHE.get("model")
         if model is None:
-            model = Model.from_pretrained(
-                "pyannote/wespeaker-voxceleb-resnet34-LM",
-                use_auth_token=os.environ.get("HF_TOKEN"))
+            # PyTorch 2.6+ strict torch.load breaks pyannote 3.x checkpoints.
+            import torch
+            _orig_load = torch.load
+            torch.load = lambda *a, **k: _orig_load(*a, **{**k, "weights_only": False})
+            try:
+                model = Model.from_pretrained(
+                    "pyannote/wespeaker-voxceleb-resnet34-LM",
+                    use_auth_token=os.environ.get("HF_TOKEN"))
+            finally:
+                torch.load = _orig_load
             EMBED_CACHE["model"] = model
         inference = EMBED_CACHE.get("inference")
         if inference is None:

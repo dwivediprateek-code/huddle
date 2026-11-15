@@ -178,7 +178,7 @@ def page_home():
                 inner = f"<p class='errline'>Processing failed — {esc((m['error'] or 'no details')[:140])}</p>"
             else:
                 inner = f"<p>{esc((m['summary'] or '')[:220])}</p>"
-            meta = (f"<span class='meta'><span class='chip {'ok' if m['status']=='done' else 'bad'}\">"
+            meta = (f"<span class='meta'><span class='chip {'ok' if m['status']=='done' else 'bad'}'>"
                     f"{m['status']}</span>"
                     + (f" · {int(m['duration']//60)} min" if m["duration"] else "")
                     + (f" · <span class='avatars'>{avs}</span>" if avs else "")
@@ -1186,6 +1186,9 @@ class Handler(BaseHTTPRequestHandler):
                     name = (form.get("name") or [""])[0].strip()
                     if speaker and name:
                         store.run("update transcript_lines set speaker=? where meeting_id=? and speaker=?",
+                                  (name, mid, speaker))
+                        # Owners extracted before the rename keep the old label.
+                        store.run("update action_items set owner=? where meeting_id=? and lower(owner)=lower(?)",
                                   (name, mid, speaker))
                         store.log_event(mid, f"Named {speaker} as {name}")
 

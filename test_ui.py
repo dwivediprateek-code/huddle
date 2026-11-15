@@ -162,6 +162,17 @@ except Exception as exc:  # noqa: BLE001
 st, health, _ = get("/healthz")
 check("healthz", st == 200)
 
+# --- 16. HTML well-formedness regression (mixed quotes in attributes) ---
+for name, page in (("home", html), ("meeting", meet), ("tasks", tasks),
+                   ("search", s1), ("settings", get("/settings")[1])):
+    bad = re.search(r"class='[^'<>]*\"", page) or re.search(r'class="[^"<>]*\'', page)
+    check(f"no mixed-quote attrs on {name}", bad is None, bad.group(0) if bad else "")
+
+# --- 17. Voices panel ---
+st, settings, _ = get("/settings")
+check("settings has voices panel", "Voices" in settings)
+check("settings lists a voice profile", "sample(s)" in settings)
+
 print(f"\n=== {len(PASS)} passed, {len(FAIL)} failed ===")
 if FAIL:
     print("FAILED:", FAIL)

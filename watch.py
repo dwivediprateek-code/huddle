@@ -365,6 +365,10 @@ class Watcher:
         emb = transcribe.speaker_embeddings(wav, rows)
         if emb:
             store.save_meeting_voices(meeting_id, emb)
+            # Named speakers become voice profiles automatically.
+            for spk_name, vec in emb.items():
+                if spk_name and not spk_name.startswith("Speaker"):
+                    voices.save_profile(spk_name, vec)
         shutil.rmtree(work, ignore_errors=True)
 
     def _to_errors(self, path, name, message):
