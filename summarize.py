@@ -25,7 +25,6 @@ Transcript part:
 def _chat(model, prompt, json_mode=True, num_predict=None):
     body = {
         "model": model, "prompt": prompt, "stream": False,
-        "think": False,  # skip private reasoning: much faster, same structured output
         "options": {"temperature": 0.2},
     }
     if json_mode:
@@ -35,17 +34,8 @@ def _chat(model, prompt, json_mode=True, num_predict=None):
     req = urllib.request.Request(
         OLLAMA_URL + "/api/generate", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=300) as resp:
-            out = json.loads(resp.read())
-    except urllib.error.HTTPError:
-        # Older Ollama builds reject the "think" field.
-        body.pop("think", None)
-        req = urllib.request.Request(
-            OLLAMA_URL + "/api/generate", data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=300) as resp:
-            out = json.loads(resp.read())
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        out = json.loads(resp.read())
     return out.get("response") or ""
 
 
