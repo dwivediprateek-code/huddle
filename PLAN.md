@@ -51,7 +51,6 @@ Huddle v1 already does the core loop: drop a recording in pCloud, get a labeled 
 **HUD-013 Custom vocabulary.** A settings page list of names, company words, and acronyms passed to Whisper's `initial_prompt` and the LLM prompt so "Huddle" and "Prateek" stop becoming "hurdle" and "pratic".
 
 ### Phase 4 — Capture and outputs (2–3 days)
-
 **HUD-014 Soundbites.** Select any transcript span, click "Make a clip", Huddle cuts it with ffmpeg into `pCloudDrive/Huddle/Clips/<meeting>/<start>-<end>.mp3` — shareable highlights without sharing the whole recording.
 
 **HUD-015 Meeting templates.** A per-folder or per-filename-prefix template choice — interview, 1:1, client call, standup — that shapes the summary prompt and the markdown layout. Default stays the general one.

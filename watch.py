@@ -272,34 +272,124 @@ class Watcher:
         os.makedirs(path, exist_ok=True)
         return base
 
+    def resummarize(self, meeting_id):
+        """Re-run only the summary from the saved transcript (fast, keeps labels)."""
+        m = store.one("select * from meetings where id=?", (meeting_id,))
+        if not m or not m["transcript_text"]:
+            return
+        store.set_status(meeting_id, "working", "Summarizing")
+        store.log_event(meeting_id, "Re-summarizing from the saved transcript")
+        try:
+            result = summarize.summarize(m["transcript_text"], self.llm_model,
+                                         known_people=store.known_people(),
+                                         style=store.get_setting("style", "general"))
+            for item in result.get("action_items") or []:
+                item["owner"] = store.canonical_owner(item.get("owner"))
+            prev_done = {a["task"].strip().lower(): a["done"] for a in
+                         store.all_rows("select task, done from action_items where meeting_id=?", (meeting_id,))}
+            result.update(duration=m["duration"], language=m["language"],
+                          speaker_count=m["speakers"], transcript_text=m["transcript_text"])
+            lines = [{"start": l["start"], "end": l["end"], "speaker": l["speaker"], "text": l["text"]}
+                     for l in store.all_rows(
+                         "select start, end, speaker, text from transcript_lines where meeting_id=? order by position",
+                         (meeting_id,))]
+            store.save_result(meeting_id, result, lines)
+            for a in store.all_rows("select id, task from action_items where meeting_id=?", (meeting_id,)):
+                if prev_done.get((a["task"] or "").strip().lower()):
+                    store.run("update action_items set done=1 where id=?", (a["id"],))
+            self.rewrite_markdown(meeting_id)
+            store.log_event(meeting_id, "Re-summary done")
+        except Exception as exc:  # noqa: BLE001
+            store.set_status(meeting_id, "error", "", str(exc))
+            store.log_event(meeting_id, f"Re-summary failed: {exc}")
+
     def write_markdown(self, meeting_id, result):
-        folder = store.one("select folder from meetings where id=?", (meeting_id,))["folder"]
+        import textwrap
+
+        m = store.one("select * from meetings where id=?", (meeting_id,))
+        folder = m["folder"]
         path = os.path.join(self.meetings_dir, folder)
         os.makedirs(path, exist_ok=True)
         actions = store.all_rows(
             "select * from action_items where meeting_id=? order by position", (meeting_id,))
+        lines = store.all_rows(
+            "select start, end, speaker, text from transcript_lines where meeting_id=? order by position",
+            (meeting_id,))
+
+        def wrap(text, width=96):
+            return "\n".join(textwrap.wrap(text, width=width)) if text else ""
+
+        meta_bits = []
+        if m:
+            if m["created"]:
+                meta_bits.append(f"**Date:** {m['created'][:16]}")
+            if m["duration"]:
+                meta_bits.append(f"**Duration:** {int(m['duration']//60)} min {int(m['duration']%60)} s")
+            if m["language"]:
+                meta_bits.append(f"**Language:** {m['language']}")
+            names = [r["speaker"] for r in store.all_rows(
+                "select distinct speaker from transcript_lines where meeting_id=? and speaker!=''",
+                (meeting_id,))]
+            if names:
+                meta_bits.append(f"**Speakers:** {', '.join(names)}")
+
+        summary_ps = [" ".join(s.strip().split()) for s in (result.get("summary") or "").split("\n") if s.strip()]
+        if not summary_ps and result.get("summary"):
+            summary_ps = [result["summary"]]
+
         with open(os.path.join(path, "summary.md"), "w") as f:
-            f.write(f"# {result.get('title') or 'Meeting'}\n\n{result.get('summary') or ''}\n\n")
-            f.write("## Decisions\n")
-            f.write("\n".join(f"- {d}" for d in result.get("decisions") or []) or "- (none)\n")
-            f.write("\n\n## Open questions\n")
-            f.write("\n".join(f"- {d}" for d in result.get("open_questions") or []) or "- (none)\n")
+            f.write(f"# {result.get('title') or 'Meeting'}\n\n")
+            if meta_bits:
+                f.write("  \n".join(meta_bits) + "\n\n")
+            f.write("## Summary\n\n")
+            f.write("\n\n".join(wrap(p) for p in summary_ps) if summary_ps else "_Not ready._")
+            f.write("\n\n## Decisions\n\n")
+            for d in result.get("decisions") or []:
+                f.write(f"- {d}\n")
+            if not result.get("decisions"):
+                f.write("_None recorded._\n")
+            f.write("\n## Open questions\n\n")
+            for d in result.get("open_questions") or []:
+                f.write(f"- {d}\n")
+            if not result.get("open_questions"):
+                f.write("_None recorded._\n")
             topics = result.get("topics") or []
             if topics:
-                f.write("\n\nTopics: " + ", ".join(topics) + "\n")
+                f.write("\n## Topics\n\n" + " ".join(f"`{t}`" for t in topics) + "\n")
+
         with open(os.path.join(path, "actions.md"), "w") as f:
-            f.write("# Action items\n\n")
-            for a in actions:
-                bits = [a["task"]]
-                if a["owner"]:
-                    bits.append(f"— {a['owner']}")
-                if a["due"]:
-                    bits.append(f"(due {a['due']})")
-                f.write(f"- [ ] {' '.join(bits)}\n")
+            f.write(f"# Action items — {result.get('title') or 'Meeting'}\n\n")
             if not actions:
-                f.write("(none)\n")
+                f.write("_No action items._\n")
+            by_owner = {}
+            for a in actions:
+                by_owner.setdefault(a["owner"] or "Unassigned", []).append(a)
+            for owner in sorted(by_owner):
+                f.write(f"## {owner}\n\n")
+                for a in by_owner[owner]:
+                    due = f" — due `{a['due']}`" if a["due"] else ""
+                    done = "x" if a["done"] else " "
+                    f.write(f"- [{done}] {a['task']}{due}\n")
+                f.write("\n")
+
         with open(os.path.join(path, "transcript.md"), "w") as f:
-            f.write((result.get("transcript_text") or "") + "\n")
+            f.write(f"# Transcript — {result.get('title') or 'Meeting'}\n\n")
+            if meta_bits:
+                f.write("  \n".join(meta_bits) + "\n\n---\n\n")
+            if not lines:
+                f.write(result.get("transcript_text") or "")
+            blocks = []
+            for l in lines:
+                stamp = transcribe.format_ts(l["start"])
+                who = l["speaker"] or "Speaker"
+                if blocks and blocks[-1]["who"] == who and l["start"] - blocks[-1]["last"] < 60:
+                    blocks[-1]["text"].append(l["text"])
+                    blocks[-1]["last"] = l["end"]
+                else:
+                    blocks.append({"who": who, "at": stamp, "text": [l["text"]], "last": l["end"]})
+            for b in blocks:
+                f.write(f"**{b['who']}** · `{b['at']}`\n\n")
+                f.write(wrap(" ".join(b["text"])) + "\n\n")
 
     def rewrite_markdown(self, meeting_id):
         m = store.one("select * from meetings where id=?", (meeting_id,))

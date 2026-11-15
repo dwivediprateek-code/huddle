@@ -27,6 +27,12 @@ Every meeting goes through the same five steps. Each step writes its progress in
 4. **Summarize.** The transcript is split into chunks that fit the model context. `gemma4:12b` in Ollama summarizes each chunk, and a second call merges those into one result returned as JSON: title, one-paragraph summary, decisions made, action items each with task, owner, and due date, open questions, and topic tags. JSON is parsed defensively; a malformed answer is retried once, then the raw text is kept as the summary. One Ollama call runs at a time, like Personal Poster.
 5. **Deliver.** The meeting, its action items, and the transcript are saved in SQLite (with an FTS5 index for search). The three markdown files are written into the pCloud meeting folder. The original recording moves to Archive.
 
+## Voice recognition
+
+When you name a speaker ("Speaker 3" → "Shubhani"), Huddle saves that speaker's **voice fingerprint** (an embedding vector from the same pyannote model the diarizer already uses). In every later meeting, each diarized cluster's fingerprint is compared against the saved voices. A confident match (cosine ≥ 0.78 and clearly ahead of the runner-up) is labeled automatically, and the meeting's "What happened" panel says which speakers were recognised. Uncertain matches stay as "Speaker N" so you can name them — and naming adds another sample to that person's profile, making future matches better. Settings shows every profile with its sample count and a Forget button.
+
+Voice profiles live in the local database only. Nothing is sent anywhere.
+
 Owners on action items are matched against a people list, so "hr" and "HR" are one person everywhere. Topic trackers and custom vocabulary are set on the Settings page. A meeting template (general, interview, 1:1, client call, standup) shapes the summary prompt. A nightly job snapshots the database into `Huddle/Backups`, and a Monday-morning job writes the weekly digest.
 
 ## What a meeting page shows
@@ -91,7 +97,7 @@ The server works without the ML libraries installed: pages render, the watcher f
 
 ## Not yet built (later work)
 
-- Speaker renaming across meetings by voice (renames are per meeting today).
 - Push tasks to Jira/Asana/Trello.
 - Live recording from the browser microphone.
 - Multi-workspace support.
+- Voice profiles across a shared family/team install (profiles are per person on this machine today).

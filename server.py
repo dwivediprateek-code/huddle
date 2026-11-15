@@ -70,6 +70,33 @@ def avatar(name, size=""):
     return f"<span class='av {cls} {size}' title=\"{esc(name)}\">{esc(initials)}</span>"
 
 
+def paragraphs(text, per=3):
+    """Split prose into readable paragraphs of ~`per` sentences."""
+    text = (text or "").strip()
+    if not text:
+        return []
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    return [" ".join(sentences[i:i + per]) for i in range(0, len(sentences), per)]
+
+
+def summary_html(text):
+    ps = paragraphs(text)
+    if not ps:
+        return "<p class='muted'>Not ready yet.</p>"
+    out = []
+    for i, p in enumerate(ps):
+        cls = " class='lede'" if i == 0 else ""
+        out.append(f"<p{cls}>{esc(p)}</p>")
+    return "".join(out)
+
+
+def icon_list(items, icon, cls):
+    if not items:
+        return ""
+    lis = "".join(f"<li><span class='ico'>{icon}</span><span>{esc(i)}</span></li>" for i in items)
+    return f"<ul class='{cls}'>{lis}</ul>"
+
+
 def status_chip(m):
     if m["status"] == "done":
         return '<span class="chip ok">done</span>'
@@ -439,16 +466,16 @@ def page_meeting(mid):
     else:
         act_html = "<div class='acts'>" + "".join(
             f"<div class='act'><span class='cbx {'on' if a['done'] else ''}' data-act='{a['id']}'>{'✓' if a['done'] else ''}</span>"
-            f"<span class=\"{'strike' if a['done'] else ''}\">{esc(a['task'])}"
-            + (f" {avatar(a['owner'])}" if a["owner"] else "")
-            + (f" <span class='chip'>due {esc(a['due'])}</span>" if a["due"] else "")
-            + f"</span></div>" for a in acts) + "</div>"
+            f"<span class='atask'><span class=\"{'strike' if a['done'] else ''}\">{esc(a['task'])}</span>"
+            + (f"<span class='ameta'>{avatar(a['owner'])} {esc(a['owner'])}</span>" if a["owner"] else "")
+            + (f"<span class='chip'>due {esc(a['due'])}</span>" if a["due"] else "")
+            + "</span></div>" for a in acts) + "</div>"
         if not acts:
             act_html = "<p class='muted'>No action items were found.</p>"
         left = f"""
-<div class="pane"><h3>Summary</h3><p style="font-size:14.5px">{esc(m['summary']) or "<span class=muted>Not ready yet.</span>"}</p>
-{('<h3>Decisions</h3><ul class=plain>' + ''.join(f'<li>{esc(d)}</li>' for d in decisions) + '</ul>') if decisions else ''}
-{('<h3>Open questions</h3><ul class=plain>' + ''.join(f'<li>{esc(d)}</li>' for d in questions) + '</ul>') if questions else ''}</div>
+<div class="pane summary-pane"><h3>Summary</h3><div class="summary">{summary_html(m['summary'])}</div></div>
+{('<div class="pane"><h3>Decisions</h3>' + icon_list(decisions, '✓', 'decisions') + '</div>') if decisions else ''}
+{('<div class="pane"><h3>Open questions</h3>' + icon_list(questions, '?', 'questions') + '</div>') if questions else ''}
 <div class="pane"><h3>Action items</h3>{act_html}</div>
 {talk_html}
 {clips_html}"""
@@ -489,6 +516,7 @@ def page_meeting(mid):
 <div class="row" style="justify-content:space-between">
 <h1>{esc(m["title"]) or esc(m["source_name"])} <button class="ghost" id="titlebtn" title="Rename this meeting">✎</button></h1>
 <div class="row">
+<form method="post" action="/meeting/{mid}/resummarize"><button title="Re-run only the summary, from the saved transcript">Re-summarize</button></form>
 <form method="post" action="/meeting/{mid}/rerun"><button>Rerun</button></form>
 <form method="post" action="/meeting/{mid}/delete" onsubmit="return confirm('Delete this meeting?')"><button class="danger">Delete</button></form>
 </div></div>
@@ -950,6 +978,18 @@ mark{{background:var(--mark);border-radius:3px;padding:0 2px}}
 .bar i{{display:block;height:100%;background:var(--accent);border-radius:99px}}
 .talk{{display:flex;gap:10px;align-items:center;margin:7px 0;font-size:13.5px}}
 ul.plain{{margin:6px 0;padding-left:20px}}
+.summary p{{margin:0 0 12px;font-size:15px;line-height:1.75;max-width:70ch}}
+.summary p.lede{{font-size:15.5px}}
+.summary p:last-child{{margin-bottom:0}}
+.decisions,.questions{{list-style:none;padding:0;margin:0}}
+.decisions li,.questions li{{display:flex;gap:10px;padding:9px 0;border-bottom:1px dashed var(--line);font-size:14.5px;line-height:1.6}}
+.decisions li:last-child,.questions li:last-child{{border-bottom:none;padding-bottom:0}}
+.ico{{flex:none;width:20px;height:20px;border-radius:50%;display:grid;place-items:center;font-size:11px;font-weight:700;background:var(--accent-soft);color:var(--accent);margin-top:2px}}
+.questions .ico{{background:var(--surface2);color:var(--muted);border:1px solid var(--line);font-weight:600}}
+.atask{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:14.5px}}
+.ameta{{display:inline-flex;gap:6px;align-items:center;font-size:13px;color:var(--muted)}}
+.errline{{color:var(--bad);font-size:14px;margin:6px 0}}
+.summary-pane h3{{margin-bottom:10px}}
 .owner-head{{display:flex;gap:10px;align-items:center;justify-content:space-between;position:sticky;top:58px;background:var(--surface);z-index:2;padding-bottom:6px;border-bottom:1px solid var(--line);margin-bottom:4px}}
 .owner{{cursor:pointer;display:inline-flex;gap:8px;align-items:center;border-radius:8px;padding:2px 6px}}
 .owner:hover{{background:var(--accent-soft)}}
@@ -1179,6 +1219,10 @@ class Handler(BaseHTTPRequestHandler):
                 if parts[2] == "rerun":
                     threading.Thread(target=WATCHER.reprocess, args=(mid,),
                                      name="huddle-rerun", daemon=True).start()
+                    return self._redirect(f"/meeting/{mid}")
+                if parts[2] == "resummarize":
+                    threading.Thread(target=WATCHER.resummarize, args=(mid,),
+                                     name="huddle-resummarize", daemon=True).start()
                     return self._redirect(f"/meeting/{mid}")
                 if parts[2] == "rename":
                     form = self._read_post()
