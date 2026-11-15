@@ -93,6 +93,36 @@ Notes:
     return _merge_naive(partials)
 
 
+def write_brief(data, model, style=""):
+    """Second pass: write the long narrative summary from the structured record.
+    Plain text mode writes far longer, more natural prose than JSON mode."""
+    notes = data.get("detailed_notes") or data.get("notes") or []
+    decisions = data.get("decisions") or []
+    insights = data.get("insights") or []
+    prompt = f"""You are writing the briefing section of a meeting record for a busy executive who was not there. Using the notes below, write a {500}-{700}-word brief in 4-5 paragraphs separated by blank lines:
+1. Context — who was involved, the purpose, the setting.
+2. The discussion in detail — the substance, arguments, trade-offs, numbers and examples actually mentioned.
+3. Decisions and their reasoning — what was agreed and why, including dissenting views.
+4. Implications, risks and open issues.
+5. Next steps and what to watch.
+Rules: flowing prose, no bullet points, no headings. Bold the single most important phrase in each paragraph with **double asterisks**. Be specific: keep names, numbers, dates, technologies. Never invent facts not in the notes. Do not mention that you are summarising.
+Meeting: {data.get('title') or ''} — {data.get('headline') or ''}
+Notes:
+{chr(10).join('- ' + str(n) for n in notes[:40])}
+Decisions: {'; '.join(str(d) for d in decisions[:12])}
+Observations: {'; '.join(str(i) for i in insights[:10])}
+"""
+    style_line = (STYLES.get(style) or style or "").strip()
+    if style_line:
+        prompt += "\nContext for tone: " + style_line
+    try:
+        text = _chat(model, prompt, json_mode=False, num_predict=1400)
+        return (text or "").strip()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("brief writer failed: %s", exc)
+        return ""
+
+
 def _merge_naive(partials):
     merged = {"title": "", "headline": "", "summary": "", "insights": [], "detailed_notes": [],
               "speaker_profiles": [], "decisions": [], "action_items": [],
@@ -233,7 +263,12 @@ def summarize(transcript, model, known_people=None, style=""):
         log.info("summarized chunk %d/%d", i + 1, len(chunks))
     if not partials:
         raise RuntimeError("the model could not produce a usable summary")
-    return _merge(partials, model, style)
+    result = _merge(partials, model, style)
+    if len(result.get("summary") or "") < 1200:  # not the elaborate brief we asked for
+        brief = write_brief(result, model, style)
+        if len(brief) > len(result.get("summary") or ""):
+            result["summary"] = brief
+    return result
 
 
 ASK_PROMPT = """You answer questions about meetings using ONLY the transcript excerpts below. Every claim must come from the excerpts. When an excerpt supports your answer, cite it inline as [Meeting title, HH:MM:SS]. If the excerpts do not contain the answer, say what is missing. Answer in at most four sentences, plain text.
