@@ -3,6 +3,8 @@ import html
 import json
 import logging
 import os
+import re
+import shutil
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -80,6 +82,11 @@ audio{{width:100%;margin:0 0 10px}}
 .spk{{cursor:pointer;border-radius:6px;padding:0 4px}}
 .spk:hover{{background:#e3f2e9}}
 mark{{background:#ffe9a8;padding:0 2px;border-radius:3px}}
+.bar{{flex:1;height:10px;background:#eef0ef;border-radius:99px;overflow:hidden;max-width:320px}}
+.bar div{{height:100%;background:var(--acc)}}
+.clipbtn{{border:none;background:none;cursor:pointer;font-size:14px;padding:2px 5px;color:var(--mut)}}
+.clipbtn:hover{{color:var(--acc)}}
+.tline.pickstart .ts{{color:var(--acc);font-weight:700}}
 .owner{{cursor:pointer;border-radius:6px;padding:0 4px}}
 .owner:hover{{background:#e3f2e9}}
 li.overdue{{color:#8f2020;font-weight:600}}
@@ -102,12 +109,12 @@ h2{{font-size:16px;margin:22px 0 8px}} h3{{margin:16px 0 4px;font-size:15px}}
 @media(max-width:600px){{main{{padding:14px 10px 50px}}}}
 </style></head><body>
 <header><h1>Huddle<span>.</span></h1>
-<nav><a href="/" class="{nav_home}">Meetings</a><a href="/tasks" class="{nav_tasks}">Tasks</a><a href="/search" class="{nav_search}">Search</a><a href="/settings" class="{nav_settings}">Settings</a></nav></header>
+<nav><a href="/" class="{nav_home}">Meetings</a><a href="/tasks" class="{nav_tasks}">Tasks</a><a href="/ask" class="{nav_ask}">Ask</a><a href="/search" class="{nav_search}">Search</a><a href="/settings" class="{nav_settings}">Settings</a></nav></header>
 <main>{body}</main></body></html>"""
 
 
 def layout(body, nav="home"):
-    return PAGE.format(body=body, **{f"nav_{k}": ("on" if k == nav else "") for k in ("home", "tasks", "search", "settings")})
+    return PAGE.format(body=body, **{f"nav_{k}": ("on" if k == nav else "") for k in ("home", "tasks", "ask", "search", "settings")})
 
 
 def page_home(qs):
@@ -134,18 +141,25 @@ def page_home(qs):
         notice = f'<div class="notice">Ollama is not answering at 127.0.0.1:11434, or {esc(WATCHER.llm_model)} is not pulled. Summaries will fail until it is running.</div>'
     if not os.path.isdir(WATCHER.watch_dir):
         notice += f'<div class="notice">The watch folder does not exist yet: <b>{esc(WATCHER.watch_dir)}</b>. Create it (or let pCloud sync) and drop recordings there.</div>'
-    body = notice + f"""
+    topic_list = [t.strip() for t in store.get_setting("topics", "").split(",") if t.strip()]
+    topics_html = ""
+    if topic_list and meetings:
+        week = store.all_rows(
+            "select transcript_text from meetings where status='done' and created >="
+            " datetime('now', 'localtime', '-7 days')")
+        corpus = " ".join(r["transcript_text"].lower() for r in week)
+        chips = "".join(
+            f"<a class='badge' href=\"/search?q={esc(t)}&kind=transcripts\">{esc(t)} × {corpus.count(t.lower())}</a>"
+            for t in topic_list)
+        topics_html = f"<div class='card'><b>Topics this week</b><br>{chips}</div>"
+    body = notice + topics_html + f"""
 <div class="card"><div class="row">
-<form action="/" method="get" style="flex:1"><input type="search" name="q" placeholder="Search meetings…" value="{esc(qs.get("q",[""])[0])}"></form>
+<form action="/search" method="get" style="flex:1"><input type="search" name="q" placeholder="Search meetings…"></form>
+<a href="/ask" class="badge">Ask Huddle →</a>
 </div>
 <p class="muted" style="margin:10px 0 0">Watching <b>{esc(WATCHER.watch_dir)}</b> · {inbox_files} file(s) in the inbox · {len(pending)} processing now</p></div>
 <table><tr><th>Meeting</th><th>Length</th><th>Actions</th><th>Status</th></tr>
 {''.join(rows) if rows else '<tr><td colspan="4" class="muted">No meetings yet. Drop a recording into the Inbox folder in pCloud.</td></tr>'}</table>"""
-    if qs.get("q"):
-        hits = store.search(qs["q"][0])
-        if hits:
-            body = f"<h2>Results for “{esc(qs['q'][0])}”</h2>" + "".join(
-                f'<div class="card"><a href="/meeting/{h["id"]}"><b>{esc(h["title"]) or "Meeting"}</b></a><br><small class="muted">{esc(h["created"][:16])}</small><p style="margin:6px 0 0">…{esc(h["snippet"])}…</p></div>' for h in hits)
     return layout(body)
 
 
@@ -160,6 +174,23 @@ def page_meeting(mid):
     decisions = json.loads(m["decisions"])
     questions = json.loads(m["open_questions"])
     topics = json.loads(m["topics"])
+    topic_list = [t for t in store.get_setting("topics", "").split(",") if t.strip()]
+    can_play = WATCHER.recording_path(mid) is not None
+
+    # talk-time share per speaker
+    talk = {}
+    for l in lines:
+        if l["speaker"]:
+            talk[l["speaker"]] = talk.get(l["speaker"], 0.0) + max(0.0, (l["end"] or 0) - (l["start"] or 0))
+    total_talk = sum(talk.values())
+    talk_html = ""
+    if total_talk > 10:
+        bars = "".join(
+            f"<div class='row' style='margin:4px 0'><span class='spk' style='min-width:110px'>{esc(spk)}</span>"
+            f"<div class='bar'><div style='width:{int(100 * secs / total_talk)}%'></div></div>"
+            f"<span class='muted' style='font-size:13px'>{int(100 * secs / total_talk)}%</span></div>"
+            for spk, secs in sorted(talk.items(), key=lambda kv: -kv[1]))
+        talk_html = f"<div class='card'><h3 style='margin-top:0'>Talk time</h3>{bars}</div>"
 
     act_html = "<ul class='acts'>" + "".join(
         f"<li><input type='checkbox' data-act='{a['id']}' {'checked' if a['done'] else ''}> "
@@ -174,9 +205,12 @@ def page_meeting(mid):
         spk = esc(l["speaker"])
         chip = f"<span class='spk' data-speaker=\"{spk}\" title='Click to rename'>{spk}</span> " if spk else ""
         text = esc(l["text"])
+        for topic in topic_list:
+            text = re.sub(rf"\b({re.escape(topic.strip())})\b", r"<mark>\1</mark>", text, flags=re.I)
+        clip_btn = "<button class='clipbtn' title='Clip from here'>&#9986;</button> " if can_play else ""
         return (f"<div class='tline' data-start='{l['start']:.2f}'>"
-                f"<span class='ts'>{esc(tr.format_ts(l['start']))}</span> {chip}"
-                f"<span class='txt' data-raw=\"{text}\">{text}</span></div>")
+                f"<span class='ts'>{esc(tr.format_ts(l['start']))}</span> {chip}{clip_btn}"
+                f"<span class='txt' data-raw=\"{esc(l['text'])}\">{text}</span></div>")
     transcript_html = "".join(tline_html(l) for l in lines)
     if not transcript_html and m["transcript_text"]:
         transcript_html = f"<pre class='transcript'>{esc(m['transcript_text'])}</pre>"
@@ -189,13 +223,21 @@ def page_meeting(mid):
     if m["speakers"]:
         facts += f" · {m['speakers']} speakers"
     topics_html = " ".join(f"<span class='badge'>{esc(t)}</span>" for t in topics)
-    can_play = WATCHER.recording_path(mid) is not None
+
+    clips = WATCHER.clips_for(mid)
+    clips_html = ""
+    if clips:
+        clips_html = ("<div class='card'><h3 style='margin-top:0'>Clips</h3>" + "".join(
+            f"<audio controls preload='none' src='/clip/{esc(m['folder'])}/{esc(c)}' style='width:100%;margin:4px 0'></audio> "
+            f"<small class='muted'>{esc(c)}</small><br>" for c in clips) + "</div>")
 
     left = f"""
 <div class="card"><h3 style="margin-top:0">Summary</h3><p>{esc(m['summary']) or '<span class=muted>Not ready yet.</span>'}</p>
 {('<h3>Decisions</h3><ul>' + ''.join(f'<li>{esc(d)}</li>' for d in decisions) + '</ul>') if decisions else ''}
 {('<h3>Open questions</h3><ul>' + ''.join(f'<li>{esc(d)}</li>' for d in questions) + '</ul>') if questions else ''}</div>
 <div class="card"><h3 style="margin-top:0">Action items</h3>{act_html}</div>
+{talk_html}
+{clips_html}
 <div class="card"><h3 style="margin-top:0">What happened</h3><small>{'<br>'.join(esc(e['created'][11:16]) + ' ' + esc(e['text']) for e in events) or '—'}</small></div>"""
 
     player = (f"<audio id='player' controls preload='metadata' src='/recording/{mid}'></audio>"
@@ -213,13 +255,15 @@ def page_meeting(mid):
 
     body = f"""
 <div class="row" style="justify-content:space-between">
-<h2 style="margin:4px 0">{esc(m["title"]) or esc(m["source_name"])}</h2>
+<h2 style="margin:4px 0">{esc(m["title"]) or esc(m["source_name"])}
+<button class="clipbtn" id="titlebtn" title="Rename this meeting">&#9998;</button></h2>
 <div class="row">
 <form method="post" action="/meeting/{mid}/rerun"><button>Rerun</button></form>
 <form method="post" action="/meeting/{mid}/delete" onsubmit="return confirm('Delete this meeting?')"><button>Delete</button></form>
 </div></div>
 <p class="muted">{facts} · {status_chip(m)} {topics_html}
-{('<span class="badge" style="color:#8f2020">' + esc(m['error']) + '</span>') if m['error'] else ''}</p>
+{('<span class="badge" style="color:#8f2020">' + esc(m['error']) + '</span>') if m['error'] else ''}
+{('<span class="badge">Click &#9986; on two lines to cut a clip</span>') if can_play and lines else ''}</p>
 <div class="mgrid">{left}{right}</div>"""
     return layout(body, nav="home")
 
@@ -256,22 +300,118 @@ def page_tasks():
     return layout(body, nav="tasks")
 
 
+def page_ask(qs):
+    q = (qs.get("q", [""])[0] or "").strip()
+    body = f"""
+<div class="card"><h3 style="margin-top:0">Ask Huddle</h3>
+<form action="/ask" method="get"><input type="search" name="q" placeholder="What did we decide about the demo deadline?" value="{esc(q)}"></form>
+<p class="muted" style="margin:8px 0 0">Answers come only from your transcripts, with citations. Everything stays on this computer.</p></div>"""
+    if q:
+        if not summarize.ollama_ok(WATCHER.llm_model):
+            body += f"<div class='notice'>Ollama is not answering, so Huddle cannot answer right now.</div>"
+            return layout(body, nav="ask")
+        like = f"%{q}%"
+        rows = store.all_rows(
+            "select m.id, m.title, l.start, l.text from transcript_lines l"
+            " join meetings m on m.id = l.meeting_id"
+            " where l.text like ? and m.status='done' order by m.id desc limit 60", (like,))
+        excerpts, seen = [], set()
+        import transcribe as tr
+        for r in rows:
+            title = r["title"] or "Meeting"
+            if r["id"] not in seen:
+                seen.add(r["id"])
+                excerpts.append({"mid": r["id"], "title": title, "lines": []})
+            if len(excerpts[-1]["lines"]) < 12:
+                excerpts[-1]["lines"].append(f"[{tr.format_ts(r['start'])}] {r['text']}")
+        if not excerpts:
+            body += "<div class='card'><span class='muted'>No transcript mentions that. Try another wording, or check the Search page.</span></div>"
+        else:
+            blocks = [f"=== {e['title']} ===\n" + "\n".join(e["lines"]) for e in excerpts]
+            try:
+                ans = summarize.answer(q, blocks, WATCHER.llm_model)
+            except Exception as exc:  # noqa: BLE001
+                ans = f"The model call failed: {esc(exc)}"
+            sources = " · ".join(
+                f"<a href='/meeting/{e['mid']}'>{esc(e['title'])}</a>" for e in excerpts)
+            body += (f"<div class='card'><h3 style='margin-top:0'>Answer</h3><p style='white-space:pre-wrap'>{esc(ans)}</p>"
+                     f"<p class='muted'>Sources: {sources}</p></div>")
+    return layout(body, nav="ask")
+
+
+def page_search(qs):
+    q = (qs.get("q", [""])[0] or "").strip()
+    kind = (qs.get("kind", ["all"])[0] or "all")
+    kinds = [("all", "Everything"), ("transcripts", "Transcripts"), ("decisions", "Decisions"),
+             ("questions", "Questions"), ("actions", "Action items")]
+    chips = " ".join(
+        f"<a class='badge' style=\"{'font-weight:700' if k == kind else ''}\" href=\"/search?q={esc(q)}&kind={k}\">{label}</a>"
+        for k, label in kinds)
+    body = f"""
+<div class="card"><div class="row"><form action="/search" method="get" style="flex:1">
+<input type="search" name="q" placeholder="Search everything — transcripts, decisions, questions, action items…" value="{esc(q)}">
+<input type="hidden" name="kind" value="{esc(kind)}"></form></div>
+<p class="muted" style="margin:10px 0 0">{chips}</p></div>"""
+    if q:
+        hits = store.search(q, kind)
+        if hits:
+            body += "".join(
+                f"<div class='card'><a href='/meeting/{h['id']}'><b>{esc(h['title']) or 'Meeting'}</b></a> "
+                f"<span class='badge'>{h['kind']}</span> <small class='muted'>{esc(h['created'][:16])}</small>"
+                f"<p style='margin:6px 0 0'>…{esc(h['snippet'])}…</p></div>" for h in hits)
+        else:
+            body += "<div class='card'><span class='muted'>Nothing found.</span></div>"
+    return layout(body, nav="search")
+
+
 def page_settings():
     watch_ok = os.path.isdir(WATCHER.watch_dir)
     out_ok = os.path.isdir(os.path.join(WATCHER.out_dir, "Meetings"))
+    disk = shutil.disk_usage(os.path.expanduser("~"))
+    models_mb = 0
+    for d in ("models", "media"):
+        p = os.path.join(ROOT, d)
+        if os.path.isdir(p):
+            models_mb = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(p) for f in fs) // (1024 * 1024)
     lines = [
         f"Watch folder: <b>{esc(WATCHER.watch_dir)}</b> — {'exists' if watch_ok else '<b>missing</b>'}",
         f"Output folder: <b>{esc(WATCHER.out_dir)}</b> — {'Meetings folder exists' if out_ok else 'not created yet'}",
         f"Whisper model: <b>{esc(WATCHER.whisper_model)}</b> (faster-whisper, downloads on first use)",
         f"Summary model: <b>{esc(WATCHER.llm_model)}</b> via Ollama — {'reachable' if summarize.ollama_ok(WATCHER.llm_model) else '<b>not reachable</b>'}",
         f"Speaker labels: <b>{'on — HF_TOKEN is set' if os.environ.get('HF_TOKEN') else 'off — set HF_TOKEN in .env to enable pyannote'}</b>",
+        f"Disk: <b>{disk.free // (1024 ** 3)} GB free</b> · models and media: {models_mb} MB",
     ]
     errs = store.all_rows("select * from meetings where status='error' order by id desc")
     err_html = "".join(
         f"<tr><td><a href='/meeting/{e['id']}'>{esc(e['title']) or esc(e['source_name'])}</a><br><small class='muted'>{esc(e['error'])}</small></td>"
         f"<td><form method='post' action='/meeting/{e['id']}/retry'><button>Retry</button></form></td></tr>" for e in errs)
-    body = f"<div class='card'>" + "<br>".join(lines) + "</div>" + (
-        f"<h2>Failed meetings</h2><table>{err_html}</table>" if errs else "")
+    events = store.all_rows(
+        "select e.created, e.text, m.source_name from events e join meetings m on m.id=e.meeting_id"
+        " order by e.id desc limit 20")
+    style = store.get_setting("style", "general")
+    style_opts = "".join(
+        f"<option value='{k}' {'selected' if k == style else ''}>{v}</option>"
+        for k, v in summarize.STYLES.items())
+    body = f"""
+<div class="card"><h3 style="margin-top:0">Meeting templates</h3>
+<form method="post" action="/settings/style"><div class="row">
+<select name="style" style="padding:8px;border:1px solid var(--line);border-radius:9px">{style_opts}</select>
+<button class="go">Save</button></div></form>
+<p class="muted" style="margin:8px 0 0">Shapes the summary and the markdown layout for new meetings. Rerun a meeting to re-summarize it with the new style.</p></div>
+
+<div class="card"><h3 style="margin-top:0">Topic trackers</h3>
+<form method="post" action="/settings/topics"><input type="text" name="topics" value="{esc(store.get_setting('topics', ''))}" placeholder="pricing, hiring, demo, Visa">
+<button class="go">Save</button></form>
+<p class="muted" style="margin:8px 0 0">Comma-separated. Every transcript highlights these words, the home page counts them across the week.</p></div>
+
+<div class="card"><h3 style="margin-top:0">Custom vocabulary</h3>
+<form method="post" action="/settings/vocab"><input type="text" name="vocab" value="{esc(store.get_setting('vocabulary', ''))}" placeholder="Huddle, Prateek, SocReel, pCloud">
+<button class="go">Save</button></form>
+<p class="muted" style="margin:8px 0 0">Names and jargon whispered to the model so it spells them right. Applies to new transcriptions.</p></div>
+
+<div class="card">{ '<br>'.join(lines) }</div>
+<h2>Recent activity</h2><div class="card"><small>{'<br>'.join(esc(e['created'][:16]) + ' — ' + esc(e['source_name']) + ' — ' + esc(e['text']) for e in events) or '—'}</small></div>
+<h2>Failed meetings</h2><table>{err_html if errs else '<tr><td class=muted>None.</td></tr>'}</table>"""
     return layout(body, nav="settings")
 
 
@@ -332,6 +472,43 @@ JS_APP = r"""
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: 'speaker=' + encodeURIComponent(chip.getAttribute('data-speaker')) +
               '&name=' + encodeURIComponent(name)
+      }).then(function () { location.reload(); });
+    });
+  });
+
+  // ---- rename the meeting ----
+  var tb = document.getElementById('titlebtn');
+  if (tb) tb.addEventListener('click', function () {
+    var h2 = document.querySelector('h2');
+    var name = prompt('Meeting title:', h2.textContent.replace('✎', '').trim());
+    if (!name) return;
+    fetch('/meeting/' + mid + '/title', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'title=' + encodeURIComponent(name)
+    }).then(function () { location.reload(); });
+  });
+
+  // ---- cut a clip: scissors on one line sets the start, on a second line sets the end ----
+  var pickStart = null;
+  document.querySelectorAll('.clipbtn').forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var line = btn.closest('.tline');
+      if (!line) return; // the title's pencil button
+      var t = parseFloat(line.getAttribute('data-start'));
+      if (pickStart === null) {
+        pickStart = t;
+        line.classList.add('pickstart');
+        return;
+      }
+      var s = Math.min(pickStart, t), en = Math.max(pickStart, t);
+      document.querySelectorAll('.tline.pickstart').forEach(function (x) { x.classList.remove('pickstart'); });
+      pickStart = null;
+      fetch('/meeting/' + mid + '/clip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'start=' + s + '&end=' + en
       }).then(function () { location.reload(); });
     });
   });
@@ -410,6 +587,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(page_home(qs))
             if path == "/tasks":
                 return self._send(page_tasks())
+            if path == "/ask":
+                return self._send(page_ask(qs))
+            if path == "/search":
+                return self._send(page_search(qs))
             if path == "/settings":
                 return self._send(page_settings())
             if path == "/app.js":
@@ -417,6 +598,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(js, ctype=ctype)
             if path.startswith("/recording/"):
                 return self._serve_recording(int(path.split("/")[2]))
+            if path.startswith("/clip/"):
+                _, _, folder, name = path.split("/", 3)
+                base = os.path.realpath(os.path.join(WATCHER.clips_dir, unquote(folder)))
+                dest = os.path.realpath(os.path.join(base, unquote(name)))
+                if not dest.startswith(os.path.realpath(WATCHER.clips_dir) + os.sep) or not os.path.isfile(dest):
+                    return self._send(layout("<div class='card'>No such clip.</div>"), code=404)
+                with open(dest, "rb") as f:
+                    data = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             if path.startswith("/meeting/"):
                 mid = int(path.split("/")[2])
                 return self._send(page_meeting(mid))
@@ -477,6 +672,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Location", "/tasks")
                 self.end_headers()
                 return
+            if path == "/settings" and len(parts) >= 2:
+                form = self._read_post()
+                if parts[1] == "topics":
+                    store.set_setting("topics", (form.get("topics") or [""])[0].strip())
+                elif parts[1] == "vocab":
+                    store.set_setting("vocabulary", (form.get("vocab") or [""])[0].strip())
+                elif parts[1] == "style":
+                    store.set_setting("style", (form.get("style") or ["general"])[0].strip())
+                self.send_response(303)
+                self.send_header("Location", "/settings")
+                self.end_headers()
+                return
             if path == "/person" and len(parts) >= 2 and parts[1] == "rename":
                 form = self._read_post()
                 store.rename_person((form.get("old") or [""])[0], (form.get("new") or [""])[0])
@@ -507,6 +714,24 @@ class Handler(BaseHTTPRequestHandler):
                 if parts[2] == "rerun":
                     threading.Thread(target=WATCHER.reprocess, args=(mid,),
                                      name="huddle-rerun", daemon=True).start()
+                elif parts[2] == "title":
+                    form = self._read_post()
+                    title = (form.get("title") or [""])[0].strip()
+                    if title:
+                        store.run("update meetings set title=? where id=?", (title, mid))
+                        m = store.one("select * from meetings where id=?", (mid,))
+                        if m:
+                            store.fts_update(mid, m["title"], m["summary"], m["transcript_text"])
+                            WATCHER.rewrite_markdown(mid)
+                elif parts[2] == "clip":
+                    form = self._read_post()
+                    start = float((form.get("start") or ["0"])[0])
+                    end = float((form.get("end") or ["0"])[0])
+                    if end > start:
+                        try:
+                            WATCHER.make_clip(mid, start, end)
+                        except Exception as exc:  # noqa: BLE001
+                            log.exception("clip failed: %s", exc)
                 elif parts[2] == "delete":
                     store.run("delete from meetings where id=?", (mid,))
                     self.send_response(303)

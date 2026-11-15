@@ -111,16 +111,28 @@ def normalize(data):
     return out
 
 
-def summarize(transcript, model, known_people=None):
+STYLES = {
+    "general": "",
+    "interview": "This is a job interview recording. Summarize the candidate's fit, strengths, concerns, and recommendation.",
+    "one-on-one": "This is a 1:1 between a manager and a report. Summarize how the person is doing, blockers, feedback given, and agreed next steps.",
+    "client-call": "This is a call with a client or vendor. Summarize requirements discussed, commitments made, commercial points, and risks.",
+    "standup": "This is a team standup. Summarize progress, blockers, and the plan for today.",
+}
+
+
+def summarize(transcript, model, known_people=None, style=""):
     """Map-reduce over transcript chunks. Raises on Ollama being unreachable."""
     text = transcript.strip()
     if not text:
         raise RuntimeError("transcript is empty; nothing to summarize")
     people_line = ", ".join(known_people or []) or "(none yet)"
+    style_line = (STYLES.get(style) or style or "").strip()
     chunks = [text[i:i + CHUNK_CHARS] for i in range(0, len(text), CHUNK_CHARS)] or [text]
     partials = []
     for i, chunk in enumerate(chunks):
         prompt = PROMPT.format(body=chunk, people=people_line)
+        if style_line:
+            prompt += "\nContext: " + style_line
         data = None
         for attempt in (1, 2):  # one retry, then skip this chunk and keep going
             try:
@@ -138,6 +150,19 @@ def summarize(transcript, model, known_people=None):
     if len(chunks) == 1:
         return normalize(partials[0])
     return _merge(partials, model)
+
+
+ASK_PROMPT = """You answer questions about meetings using ONLY the transcript excerpts below. Every claim must come from the excerpts. When an excerpt supports your answer, cite it inline as [Meeting title, HH:MM:SS]. If the excerpts do not contain the answer, say what is missing. Keep the answer under 200 words.
+Question: {question}
+Transcript excerpts:
+{body}"""
+
+
+def answer(question, excerpts, model):
+    """Ask Huddle: one Ollama call over search-found excerpts."""
+    body = "\n\n".join(excerpts)[:30000]
+    text = _chat(model, ASK_PROMPT.format(question=question, body=body))
+    return text.strip()
 
 
 def ollama_ok(model):

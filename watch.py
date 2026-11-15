@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import shutil
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -26,6 +27,7 @@ class Watcher:
         self.meetings_dir = os.path.join(self.out_dir, "Meetings")
         self.errors_dir = os.path.join(self.out_dir, "Errors")
         self.archive_dir = os.path.join(self.out_dir, "Archive")
+        self.clips_dir = os.path.join(self.out_dir, "Clips")
         self.work_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "media", "work")
         self.whisper_model = whisper_model
         self.llm_model = llm_model
@@ -33,7 +35,8 @@ class Watcher:
         self.thread = None
 
     def ensure_folders(self):
-        for d in (self.watch_dir, self.meetings_dir, self.errors_dir, self.archive_dir, self.work_dir):
+        for d in (self.watch_dir, self.meetings_dir, self.errors_dir, self.archive_dir,
+                  self.clips_dir, self.work_dir):
             os.makedirs(d, exist_ok=True)
 
     def start(self):
@@ -44,14 +47,33 @@ class Watcher:
         self.digest_thread.start()
 
     def _digest_loop(self):
-        """Write the weekly digest on Monday mornings (checked hourly)."""
+        """Write the weekly digest on Monday mornings; snapshot the DB nightly."""
+        last_backup = ""
         while True:
             try:
                 if time.localtime().tm_wday == 0 and time.localtime().tm_hour >= 6:
                     self.write_digest()
+                day = time.strftime("%Y-%m-%d")
+                if day != last_backup and time.localtime().tm_hour >= 3:
+                    self.backup_db()
+                    last_backup = day
             except Exception as exc:  # noqa: BLE001
-                log.exception("digest: %s", exc)
+                log.exception("digest/backup: %s", exc)
             time.sleep(3600)
+
+    def backup_db(self):
+        """Nightly gzipped snapshot of data.sqlite into pCloud Backups."""
+        import gzip
+        backup_dir = os.path.join(self.out_dir, "Backups")
+        os.makedirs(backup_dir, exist_ok=True)
+        src = store.db_path()
+        dest = os.path.join(backup_dir, f"huddle-db-{time.strftime('%Y-%m-%d')}.sqlite.gz")
+        if os.path.exists(dest):
+            return dest
+        with open(src, "rb") as fin, gzip.open(dest, "wb") as fout:
+            fout.write(fin.read())
+        log.info("db snapshot: %s", dest)
+        return dest
 
     def write_digest(self, force=False):
         """digest-<date>.md in the pCloud folder: open items, last week's meetings and decisions."""
@@ -159,13 +181,28 @@ class Watcher:
     def _run(self, meeting_id, path, name):
         stem = self.slug(name)
         work = os.path.join(self.work_dir, f"{meeting_id}-{stem}")
-        store.set_status(meeting_id, "working", "Converting audio")
-        store.log_event(meeting_id, "Converting to 16 kHz mono WAV")
-        wav, duration = transcribe.convert(path, work)
+        vocab = store.get_setting("vocabulary", "")
+        style = store.get_setting("style", "general")
+        if os.path.isfile(os.path.join(work, "audio.wav")):
+            store.log_event(meeting_id, "Reusing the converted audio from the previous attempt")
+            wav = os.path.join(work, "audio.wav")
+            duration = 0.0
+            try:
+                out = subprocess.run(
+                    ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of",
+                     "default=noprint_wrappers=1:nokey=1", wav],
+                    check=True, capture_output=True, text=True)
+                duration = float(out.stdout.strip())
+            except Exception:
+                pass
+        else:
+            store.set_status(meeting_id, "working", "Converting audio")
+            store.log_event(meeting_id, "Converting to 16 kHz mono WAV")
+            wav, duration = transcribe.convert(path, work)
 
         store.set_status(meeting_id, "working", "Transcribing")
         store.log_event(meeting_id, f"Transcribing with whisper {self.whisper_model}")
-        segments, language = transcribe.transcribe(wav, self.whisper_model)
+        segments, language = transcribe.transcribe(wav, self.whisper_model, initial_prompt=vocab)
 
         store.set_status(meeting_id, "working", "Labeling speakers")
         if os.environ.get("HF_TOKEN"):
@@ -189,7 +226,8 @@ class Watcher:
 
         store.set_status(meeting_id, "working", "Summarizing")
         store.log_event(meeting_id, f"Asking {self.llm_model} for the summary")
-        result = summarize.summarize(text, self.llm_model, known_people=store.known_people())
+        result = summarize.summarize(text, self.llm_model, known_people=store.known_people(),
+                                     style=style)
         for item in result.get("action_items") or []:
             item["owner"] = store.canonical_owner(item.get("owner"))
         result.update(duration=duration, language=language, speaker_count=max(speaker_count, 0),
@@ -263,6 +301,32 @@ class Watcher:
                   "decisions": json.loads(m["decisions"]), "open_questions": json.loads(m["open_questions"]),
                   "topics": json.loads(m["topics"]), "transcript_text": m["transcript_text"]}
         self.write_markdown(meeting_id, result)
+
+    def make_clip(self, meeting_id, start, end):
+        """ffmpeg-cut a soundbite from the archived recording into Clips/."""
+        src = self.recording_path(meeting_id)
+        if not src:
+            raise RuntimeError("no archived recording to cut from")
+        m = store.one("select folder from meetings where id=?", (meeting_id,))
+        dest_dir = os.path.join(self.clips_dir, m["folder"])
+        os.makedirs(dest_dir, exist_ok=True)
+        name = f"clip-{int(start):06d}-{int(end):06d}.mp3"
+        dest = os.path.join(dest_dir, name)
+        n = 2
+        while os.path.exists(dest):
+            dest = os.path.join(dest_dir, f"clip-{int(start):06d}-{int(end):06d}-{n}.mp3")
+            n += 1
+        subprocess.run(
+            ["ffmpeg", "-y", "-ss", str(max(0.0, start)), "-to", str(end), "-i", src,
+             "-ac", "1", "-b:a", "96k", dest],
+            check=True, capture_output=True)
+        return dest
+
+    def clips_for(self, meeting_id):
+        m = store.one("select folder from meetings where id=?", (meeting_id,))
+        if not m or not os.path.isdir(os.path.join(self.clips_dir, m["folder"])):
+            return []
+        return sorted(os.listdir(os.path.join(self.clips_dir, m["folder"])))
 
     def _to_errors(self, path, name, message):
         try:

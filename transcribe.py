@@ -39,7 +39,7 @@ def _load_wav(path):
     return data
 
 
-def transcribe(wav, model_name):
+def transcribe(wav, model_name, initial_prompt=None):
     """faster-whisper. Returns (segments, language). Missing library raises RuntimeError."""
     try:
         from faster_whisper import WhisperModel
@@ -48,7 +48,11 @@ def transcribe(wav, model_name):
     if model_name not in _model_cache:
         _model_cache[model_name] = WhisperModel(
             model_name, device="cpu", compute_type="int8", download_root=MODEL_DIR)
-    segments, info = _model_cache[model_name].transcribe(_load_wav(wav), vad_filter=True)
+    kwargs = {"vad_filter": True}
+    if initial_prompt:
+        kwargs["initial_prompt"] = (
+            "Names, projects, and terms that may appear: " + initial_prompt)
+    segments, info = _model_cache[model_name].transcribe(_load_wav(wav), **kwargs)
     segs = [{"start": s.start, "end": s.end, "text": s.text.strip()} for s in segments
             if s.text.strip()]
     return segs, (info.language or "")

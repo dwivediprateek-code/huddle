@@ -73,6 +73,13 @@ create table if not exists people (
   id integer primary key,
   name text not null unique
 );
+create table if not exists settings (
+  key text primary key,
+  value text not null default ''
+);
+create virtual table if not exists meetings_fts using fts5(
+  title, summary, transcript, content=''
+);
 create index if not exists transcript_meeting on transcript_lines(meeting_id, position);
 create index if not exists action_meeting on action_items(meeting_id, position);
 create index if not exists events_meeting on events(meeting_id, id);
@@ -145,6 +152,8 @@ def save_result(meeting_id, result, lines):
             (meeting_id, i, line.get("start") or 0, line.get("end") or 0,
              line.get("speaker") or "", line.get("text") or ""))
     conn.commit()
+    fts_update(meeting_id, result.get("title") or "", result.get("summary") or "",
+               result.get("transcript_text") or "")
 
 
 def known_people():
@@ -185,18 +194,80 @@ def open_actions():
     return rows
 
 
-def search(q):
-    """Search titles, summaries, and transcripts. Returns meeting hits with a snippet."""
+def get_setting(key, default=""):
+    r = one("select value from settings where key=?", (key,))
+    return r["value"] if r else default
+
+
+def set_setting(key, value):
+    run("insert into settings (key, value) values (?, ?) on conflict(key) do update set value=excluded.value",
+        (key, value))
+
+
+def fts_update(meeting_id, title, summary, transcript):
+    conn = db()
+    conn.execute("delete from meetings_fts where rowid=?", (meeting_id,))
+    conn.execute("insert into meetings_fts (rowid, title, summary, transcript) values (?,?,?,?)",
+                 (meeting_id, title or "", summary or "", transcript or ""))
+    conn.commit()
+
+
+def fts_rebuild():
+    conn = db()
+    conn.execute("delete from meetings_fts")
+    for m in conn.execute("select id, title, summary, transcript_text from meetings where status='done'"):
+        conn.execute("insert into meetings_fts (rowid, title, summary, transcript) values (?,?,?,?)",
+                     (m["id"], m["title"] or "", m["summary"] or "", m["transcript_text"] or ""))
+    conn.commit()
+
+
+def search(q, kind="all"):
+    """Search meetings. kind: all, transcripts, decisions, questions, actions.
+    Returns meeting hits with a snippet."""
+    q = (q or "").strip()
+    if not q:
+        return []
     like = f"%{q}%"
     hits = []
-    for m in all_rows(
-            "select id, title, created, summary, transcript_text from meetings"
-            " where status='done' and (title like ? or summary like ? or transcript_text like ?)"
-            " order by id desc", (like, like, like)):
-        snippet = ""
-        text = m["transcript_text"]
-        pos = text.lower().find(q.lower())
-        if pos >= 0:
-            snippet = text[max(0, pos - 80):pos + 120].replace("\n", " ")
-        hits.append({"id": m["id"], "title": m["title"], "created": m["created"], "snippet": snippet})
+    if kind in ("actions", "all"):
+        for m in all_rows(
+                "select distinct m.id, m.title, m.created, a.task from action_items a"
+                " join meetings m on m.id=a.meeting_id where a.task like ? and m.status='done'"
+                " order by m.id desc", (like,)):
+            hits.append({"id": m["id"], "title": m["title"], "created": m["created"], "snippet": m["task"], "kind": "action"})
+    if kind in ("decisions", "all"):
+        for m in all_rows(
+                "select id, title, created, decisions from meetings"
+                " where status='done' and decisions like ? order by id desc", (like,)):
+            for d in json.loads(m["decisions"]):
+                if q.lower() in d.lower():
+                    hits.append({"id": m["id"], "title": m["title"], "created": m["created"],
+                                 "snippet": d, "kind": "decision"})
+    if kind in ("questions", "all"):
+        for m in all_rows(
+                "select id, title, created, open_questions from meetings"
+                " where status='done' and open_questions like ? order by id desc", (like,)):
+            for d in json.loads(m["open_questions"]):
+                if q.lower() in d.lower():
+                    hits.append({"id": m["id"], "title": m["title"], "created": m["created"],
+                                 "snippet": d, "kind": "question"})
+    if kind in ("transcripts", "all"):
+        rows = []
+        try:
+            fts_q = " ".join(f'"{w}"' for w in q.replace('"', " ").split())
+            rows = [dict(r) for r in db().execute(
+                "select rowid from meetings_fts where meetings_fts match ? order by rank limit 50", (fts_q,))]
+        except Exception:
+            rows = all_rows("select id from meetings where status='done' and transcript_text like ?"
+                            " order by id desc", (like,))
+        for r in rows:
+            m = one("select id, title, created, transcript_text from meetings where id=? and status='done'", (r["rowid"] if "rowid" in r.keys() else r["id"],))
+            if not m:
+                continue
+            text = m["transcript_text"]
+            pos = text.lower().find(q.lower())
+            if pos >= 0:
+                hits.append({"id": m["id"], "title": m["title"], "created": m["created"],
+                             "snippet": text[max(0, pos - 80):pos + 120].replace("\n", " "),
+                             "kind": "transcript"})
     return hits
