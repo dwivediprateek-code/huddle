@@ -38,7 +38,12 @@ def _parse(text):
     text = text.strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
-    data = json.loads(text)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        # Tolerate the model appending prose after the JSON object.
+        obj, _ = json.JSONDecoder().raw_decode(text)
+        data = obj
     if not isinstance(data, dict):
         raise ValueError("not a JSON object")
     return data
@@ -114,12 +119,20 @@ def summarize(transcript, model):
     partials = []
     for i, chunk in enumerate(chunks):
         prompt = PROMPT.format(body=chunk)
-        try:
-            partials.append(_parse(_chat(model, prompt)))
-        except Exception:
-            # One retry, then keep going with whatever other chunks gave us.
-            partials.append(_parse(_chat(model, prompt)))
+        data = None
+        for attempt in (1, 2):  # one retry, then skip this chunk and keep going
+            try:
+                data = _parse(_chat(model, prompt))
+                break
+            except Exception as exc:
+                log.warning("chunk %d/%d attempt %d failed: %s", i + 1, len(chunks), attempt, exc)
+        if data is None:
+            log.error("skipping chunk %d/%d after two bad answers", i + 1, len(chunks))
+            continue
+        partials.append(data)
         log.info("summarized chunk %d/%d", i + 1, len(chunks))
+    if not partials:
+        raise RuntimeError("the model could not produce a usable summary")
     if len(chunks) == 1:
         return normalize(partials[0])
     return _merge(partials, model)

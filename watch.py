@@ -129,6 +129,9 @@ class Watcher:
         text = transcribe.transcript_text(segments)
         if not text:
             raise RuntimeError("no speech found in the recording")
+        # Keep the transcript as soon as we have it, so a summarize-stage
+        # failure can be re-run without transcribing again.
+        store.run("update meetings set transcript_text=? where id=?", (text, meeting_id))
 
         store.set_status(meeting_id, "working", "Summarizing")
         store.log_event(meeting_id, f"Asking {self.llm_model} for the summary")

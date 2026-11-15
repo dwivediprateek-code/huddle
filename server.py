@@ -233,7 +233,7 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/", ""):
                 return self._send(page_home(qs))
             if path == "/search":
-                return self._send(page_home({**qs, "q": qs.get("q", [""]) and qs["q"]}))
+                return self._send(page_home(qs))
             if path == "/settings":
                 return self._send(page_settings())
             if path.startswith("/meeting/"):
