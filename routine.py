@@ -33,7 +33,7 @@ STOP_HOUR = 8
 CYCLE_MIN = 30
 STUCK_MIN = 45          # no events while 'working' for this long => restart
 INBOX_IDLE_MIN = 12     # inbox file waiting with nothing running => poke server
-SUMMARY_MIN_CHARS = 2000 # an elaborate brief is far longer
+SUMMARY_MIN_CHARS = 2800 # an elaborate brief is 500+ words
 MAX_FILE_ATTEMPTS = 3
 MAX_SUMMARY_ATTEMPTS = 2
 

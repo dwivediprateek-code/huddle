@@ -39,7 +39,7 @@ def _chat(model, prompt, json_mode=True, num_predict=None):
     req = urllib.request.Request(
         OLLAMA_URL + "/api/generate", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=300) as resp:
+    with urllib.request.urlopen(req, timeout=900) as resp:
         out = json.loads(resp.read())
     return out.get("response") or ""
 
@@ -77,8 +77,8 @@ Rules: be specific — keep names, numbers, dates, technologies. Never write "di
 Notes:
 {body}"""
     payload = json.dumps(partials, ensure_ascii=False)
-    # Long payloads can make the model return an empty object: try shrinking.
-    for cap in (16000, 7000):
+    # Long payloads can make the model return an empty object or time out: shrink.
+    for cap in (12000, 6000):
         prompt = prompt_tpl.format(body=payload[:cap])
         if style_line:
             prompt += "\nContext: " + style_line
@@ -116,8 +116,16 @@ Observations: {'; '.join(str(i) for i in insights[:10])}
     if style_line:
         prompt += "\nContext for tone: " + style_line
     try:
-        text = _chat(model, prompt, json_mode=False, num_predict=1400)
-        return (text or "").strip()
+        text = _chat(model, prompt, json_mode=False, num_predict=2200)
+        text = (text or "").strip()
+        if len(text) < 2500:  # ask once more for the full length
+            text2 = _chat(
+                model,
+                prompt + "\nExpand this draft to the full 500-700 words, keeping the same facts:\n" + text,
+                json_mode=False, num_predict=2200).strip()
+            if len(text2) > len(text):
+                text = text2
+        return text
     except Exception as exc:  # noqa: BLE001
         log.warning("brief writer failed: %s", exc)
         return ""
@@ -183,7 +191,17 @@ def normalize(data):
         out["summary"] = " ".join(out["notes"][:8])
     if not out["title"]:
         out["title"] = (out["headline"] or out["summary"])[:60].strip(" .")
-    out["insights"] = [str(d).strip() for d in (data.get("insights") or []) if str(d).strip()][:5]
+    out["insights"] = []
+    for raw in data.get("insights") or []:
+        if isinstance(raw, dict):
+            text = raw.get("point") or raw.get("insight") or raw.get("text") or raw.get("observation") or ""
+            grounded = raw.get("grounded_in_text") or raw.get("evidence") or ""
+            if text:
+                out["insights"].append(str(text).strip() +
+                                       (f" — {str(grounded).strip()[:120]}" if grounded else ""))
+        elif str(raw).strip():
+            out["insights"].append(str(raw).strip())
+    out["insights"] = out["insights"][:6]
     out["detailed_notes"] = [str(d).strip() for d in (data.get("detailed_notes") or [])
                              if str(d).strip()][:40]
     profiles = []
