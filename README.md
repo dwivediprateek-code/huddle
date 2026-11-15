@@ -6,7 +6,7 @@ Huddle watches `~/pCloudDrive/Huddle/Inbox`. A recording that lands there is tra
 
 - Python 3.12 in a venv (setup.sh creates it with uv) plus the libraries in requirements.txt.
 - `ffmpeg` and `ffprobe`.
-- [Ollama](http://127.0.0.1:11434) with `gemma4:12b`.
+- [Ollama](http://127.0.0.1:11434) with `gemma4:12b`. Summaries run inside Ollama, so they use whatever GPU setup Ollama already has (an AMD GPU configured for Ollama works as-is). Transcription and speaker labeling run on CPU inside Huddle and need no GPU.
 - Optional: a free HuggingFace token in `.env` as `HF_TOKEN` to download the pyannote speaker-labeling models.
 
 ## Run

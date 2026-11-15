@@ -28,6 +28,17 @@ def convert(src, work_dir):
     return wav, float(out.stdout.strip())
 
 
+def _load_wav(path):
+    """Decode our ffmpeg-made 16 kHz mono WAV with the stdlib, skipping PyAV."""
+    import wave
+
+    import numpy as np
+    with wave.open(path, "rb") as w:
+        frames = w.readframes(w.getnframes())
+        data = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    return data
+
+
 def transcribe(wav, model_name):
     """faster-whisper. Returns (segments, language). Missing library raises RuntimeError."""
     try:
@@ -37,7 +48,7 @@ def transcribe(wav, model_name):
     if model_name not in _model_cache:
         _model_cache[model_name] = WhisperModel(
             model_name, device="cpu", compute_type="int8", download_root=MODEL_DIR)
-    segments, info = _model_cache[model_name].transcribe(wav, vad_filter=True)
+    segments, info = _model_cache[model_name].transcribe(_load_wav(wav), vad_filter=True)
     segs = [{"start": s.start, "end": s.end, "text": s.text.strip()} for s in segments
             if s.text.strip()]
     return segs, (info.language or "")
