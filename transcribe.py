@@ -70,9 +70,22 @@ def label_speakers(wav, segments, min_speakers=1, max_speakers=8):
         from pyannote.audio import Pipeline
         from huggingface_hub import whoami
         whoami()  # fails fast with a clear error when HF_TOKEN is absent or wrong
-        pipeline = Pipeline.from_pretrained(
-            "pyannote/speaker-diarization-3.1", token=os.environ.get("HF_TOKEN"))
-        result = pipeline(wav)
+        tok = os.environ.get("HF_TOKEN")
+        # PyTorch 2.6+ defaults torch.load(weights_only=True); pyannote 3.x
+        # checkpoints need the permissive loader. Shim only inside this call.
+        import torch
+        _orig_load = torch.load
+        torch.load = lambda *a, **k: _orig_load(*a, **{**k, "weights_only": False})
+        try:
+            try:
+                pipeline = Pipeline.from_pretrained(
+                    "pyannote/speaker-diarization-3.1", token=tok)
+            except TypeError:  # pyannote.audio 3.x
+                pipeline = Pipeline.from_pretrained(
+                    "pyannote/speaker-diarization-3.1", use_auth_token=tok)
+            result = pipeline(wav)
+        finally:
+            torch.load = _orig_load
         labels = sorted({label for _, _, label in result.itertracks(yield_label=True)})
         segments = list(segments)
         for seg in segments:
