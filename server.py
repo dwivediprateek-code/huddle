@@ -299,14 +299,17 @@ def page_ask(qs):
         chat.append("<div class='bubble a'>Ollama is not answering right now, so Huddle cannot answer. Start Ollama and ask again.</div>")
     else:
         rows = ask_search(q)
-        excerpts, by_title = [], {}
+        excerpts, seen_mids = [], set()
         for r in rows:
             title = r["title"] or "Meeting"
-            if r["id"] not in by_title:
-                by_title[title] = r["id"]
-                excerpts.append({"mid": r["id"], "title": title, "lines": []})
-            if len(excerpts[-1]["lines"]) < 12:
-                excerpts[-1]["lines"].append(f"[{transcribe.format_ts(r['start'])}] {r['text']}")
+            if r["id"] in seen_mids:
+                group = next((e for e in excerpts if e["mid"] == r["id"]), None)
+                if group and len(group["lines"]) < 10:
+                    group["lines"].append(f"[{transcribe.format_ts(r['start'])}] {r['text']}")
+                continue
+            seen_mids.add(r["id"])
+            excerpts.append({"mid": r["id"], "title": title,
+                             "lines": [f"[{transcribe.format_ts(r['start'])}] {r['text']}"]})
         if not excerpts:
             chat.append("<div class='bubble a'>No transcript mentions that. Try another wording, or check the Search page.</div>")
         else:
@@ -315,10 +318,14 @@ def page_ask(qs):
                 ans = summarize.answer(q, blocks, WATCHER.llm_model)
             except Exception as exc:  # noqa: BLE001
                 ans = f"The model call failed: {exc}"
+            if not (ans or "").strip():
+                ans = "The model returned an empty answer. Try rephrasing the question."
             text = esc(ans)
+            title_to_mid = {e["title"]: e["mid"] for e in excerpts}
+
             def cite(mo):
                 title, ts = mo.group(1), mo.group(2)
-                mid = by_title.get(html.unescape(title))
+                mid = title_to_mid.get(html.unescape(title))
                 if not mid:
                     return mo.group(0)
                 return (f"<a class='cite' href='/meeting/{mid}'>▦ {title}, {ts}</a>")
