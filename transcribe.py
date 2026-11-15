@@ -67,7 +67,7 @@ def label_speakers(wav, segments, min_speakers=1, max_speakers=8):
         from huggingface_hub import whoami
         whoami()  # fails fast with a clear error when HF_TOKEN is absent or wrong
         pipeline = Pipeline.from_pretrained(
-            "pyannote/speaker-diarization-3.1", use_auth_token=os.environ.get("HF_TOKEN"))
+            "pyannote/speaker-diarization-3.1", token=os.environ.get("HF_TOKEN"))
         result = pipeline(wav)
         labels = sorted({label for _, _, label in result.itertracks(yield_label=True)})
         segments = list(segments)

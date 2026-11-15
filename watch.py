@@ -145,7 +145,8 @@ class Watcher:
         folder = self.meeting_folder(meeting_id, result.get("title") or stem)
         store.run("update meetings set folder=? where id=?", (folder, meeting_id))
         self.write_markdown(meeting_id, result)
-        shutil.move(path, os.path.join(self.archive_dir, self.unique(self.archive_dir, name)))
+        if os.path.dirname(path) not in (self.archive_dir,):
+            shutil.move(path, os.path.join(self.archive_dir, self.unique(self.archive_dir, name)))
         shutil.rmtree(work, ignore_errors=True)
         store.log_event(meeting_id, "Done")
 
@@ -222,15 +223,29 @@ class Watcher:
         return False
 
     def reprocess(self, meeting_id):
-        """Rerun the summary on a finished meeting's stored transcript."""
+        """Rerun a meeting. Full pipeline from the archived copy when available,
+        otherwise just the summary from the stored transcript."""
         m = store.one("select * from meetings where id=?", (meeting_id,))
         if not m:
             return
-        if not m["transcript_text"]:
-            self.retry(meeting_id)
+        source = None
+        for d in (self.archive_dir, self.errors_dir):
+            cand = os.path.join(d, m["source_name"])
+            if os.path.isfile(cand):
+                source = cand
+                break
+        if source:
+            store.set_status(meeting_id, "working", "Re-running")
+            store.log_event(meeting_id, "Re-running the full pipeline")
+            try:
+                self._run(meeting_id, source, m["source_name"])
+            except Exception as exc:  # noqa: BLE001
+                store.set_status(meeting_id, "error", "", str(exc))
+                store.log_event(meeting_id, f"Re-run failed: {exc}")
             return
-        store.set_status(meeting_id, "working", "Summarizing")
-        store.log_event(meeting_id, f"Re-running the summary with {self.llm_model}")
+        if m["transcript_text"]:
+            store.set_status(meeting_id, "working", "Summarizing")
+            store.log_event(meeting_id, f"Re-running the summary with {self.llm_model}")
         try:
             result = summarize.summarize(m["transcript_text"], self.llm_model)
             result.update(duration=m["duration"], language=m["language"],
