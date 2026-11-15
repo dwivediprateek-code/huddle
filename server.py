@@ -1146,7 +1146,7 @@ class Handler(BaseHTTPRequestHandler):
                 form = self._read_post()
                 store.rename_person((form.get("old") or [""])[0], (form.get("new") or [""])[0])
                 return self._redirect("/tasks")
-            if path == "/settings" and len(parts) >= 2:
+            if path.startswith("/settings/") and len(parts) >= 2:
                 form = self._read_post()
                 if parts[1] == "topics":
                     store.set_setting("topics", (form.get("topics") or [""])[0].strip())
@@ -1156,8 +1156,8 @@ class Handler(BaseHTTPRequestHandler):
                     store.set_setting("style", (form.get("style") or ["general"])[0].strip())
                 return self._redirect("/settings")
             if len(parts) == 3 and parts[0] == "action" and parts[2] == "toggle" and parts[1].isdigit():
-                store.run("update action_items set done = 1 - done where id=?", (int(parts[0]),))
-                row = store.one("select meeting_id from action_items where id=?", (int(parts[0]),))
+                store.run("update action_items set done = 1 - done where id=?", (int(parts[1]),))
+                row = store.one("select meeting_id from action_items where id=?", (int(parts[1]),))
                 if row:
                     WATCHER.rewrite_markdown(row["meeting_id"])
                 return self._send("ok", ctype="text/plain")
