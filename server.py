@@ -174,7 +174,10 @@ def page_home():
                      f"<div class='sk' style='width:75%'></div>")
             meta = f"<span class='meta'><span class='chip work'><span class='spin'>◌</span> {esc(m['detail'] or 'working')}</span></span>"
         else:
-            inner = f"<p>{esc((m['summary'] or '')[:220])}</p>"
+            if m["status"] == "error":
+                inner = f"<p class='errline'>Processing failed — {esc((m['error'] or 'no details')[:140])}</p>"
+            else:
+                inner = f"<p>{esc((m['summary'] or '')[:220])}</p>"
             meta = (f"<span class='meta'><span class='chip {'ok' if m['status']=='done' else 'bad'}\">"
                     f"{m['status']}</span>"
                     + (f" · {int(m['duration']//60)} min" if m["duration"] else "")

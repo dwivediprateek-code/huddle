@@ -352,7 +352,7 @@ class Watcher:
         m = store.one("select source_name from meetings where id=?", (meeting_id,))
         if not m:
             return False
-        for d in (self.archive_dir, self.errors_dir):
+        for d in (self.archive_dir, self.errors_dir, os.path.join(self.work_dir, "staging")):
             cand = os.path.join(d, m["source_name"])
             if os.path.isfile(cand):
                 shutil.copy(cand, os.path.join(self.watch_dir, m["source_name"]))
@@ -368,7 +368,7 @@ class Watcher:
         if not m:
             return
         source = None
-        for d in (self.archive_dir, self.errors_dir):
+        for d in (self.archive_dir, self.errors_dir, os.path.join(self.work_dir, "staging")):
             cand = os.path.join(d, m["source_name"])
             if os.path.isfile(cand):
                 source = cand
