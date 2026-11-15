@@ -78,7 +78,7 @@ create table if not exists settings (
   value text not null default ''
 );
 create virtual table if not exists meetings_fts using fts5(
-  title, summary, transcript, content=''
+  title, summary, transcript, content='', contentless_delete=1
 );
 create index if not exists transcript_meeting on transcript_lines(meeting_id, position);
 create index if not exists action_meeting on action_items(meeting_id, position);
@@ -206,7 +206,12 @@ def set_setting(key, value):
 
 def fts_update(meeting_id, title, summary, transcript):
     conn = db()
-    conn.execute("delete from meetings_fts where rowid=?", (meeting_id,))
+    try:
+        conn.execute("delete from meetings_fts where rowid=?", (meeting_id,))
+    except sqlite3.OperationalError:
+        # Older SQLite without contentless_delete: rebuild the index wholesale.
+        fts_rebuild()
+        return
     conn.execute("insert into meetings_fts (rowid, title, summary, transcript) values (?,?,?,?)",
                  (meeting_id, title or "", summary or "", transcript or ""))
     conn.commit()
@@ -214,7 +219,16 @@ def fts_update(meeting_id, title, summary, transcript):
 
 def fts_rebuild():
     conn = db()
-    conn.execute("delete from meetings_fts")
+    try:
+        conn.execute("drop table if exists meetings_fts")
+    except Exception:
+        pass
+    try:
+        conn.execute("create virtual table meetings_fts using fts5("
+                     "title, summary, transcript, content='', contentless_delete=1)")
+    except sqlite3.OperationalError:
+        conn.execute("create virtual table meetings_fts using fts5("
+                     "title, summary, transcript, content='')")
     for m in conn.execute("select id, title, summary, transcript_text from meetings where status='done'"):
         conn.execute("insert into meetings_fts (rowid, title, summary, transcript) values (?,?,?,?)",
                      (m["id"], m["title"] or "", m["summary"] or "", m["transcript_text"] or ""))
