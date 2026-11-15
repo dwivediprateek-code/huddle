@@ -798,7 +798,7 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
 --sp0:#0e7c86;--sp1:#b06d1c;--sp2:#7c5cbf;--sp3:#c24d7c;--sp4:#2a7fbf;--sp5:#5c8f1f;--sp6:#bf5c2a;--sp7:#1f8f8f}}
 html.dark{{--bg:#0e1310;--surface:#161d19;--surface2:#1c2420;--ink:#e9ece9;--muted:#96a29b;--line:#262f2a;
 --accent:#3fbf8a;--accent-soft:rgba(63,191,138,.14);--ok:#4ade80;--warn:#fbbf24;--bad:#f87171;--mark:rgba(255,233,168,.25)}}
-*{{box-sizing:border-box}} body{{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;transition:background .18s,color .18s}}
+*{{box-sizing:border-box}} body{{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;transition:background .18s,color .18s;overflow-wrap:break-word}}
 .shell{{display:grid;grid-template-columns:232px 1fr;min-height:100vh}}
 .rail{{background:var(--surface);border-right:1px solid var(--line);padding:18px 12px;display:flex;flex-direction:column;gap:4px;position:sticky;top:0;height:100vh}}
 .logo{{display:flex;align-items:center;gap:9px;font-weight:750;font-size:17px;padding:4px 10px 18px}}
@@ -852,7 +852,32 @@ h3{{margin:0 0 10px;font-size:15px}}
 .tl{{font-variant-numeric:tabular-nums;font-size:12px;color:var(--muted);white-space:nowrap}}
 .speed{{border:1px solid var(--line);background:var(--surface2);border-radius:99px;padding:3px 10px;font-size:12px;font-weight:650;cursor:pointer;color:var(--ink)}}
 .mgrid{{display:grid;grid-template-columns:42% 1fr;gap:14px;align-items:start}}
-@media(max-width:960px){{.mgrid{{grid-template-columns:1fr}}.tiles{{grid-template-columns:1fr 1fr}}.shell{{grid-template-columns:1fr}}.rail{{display:none}}.brand{{display:block}}.player{{top:52px}}}}
+.mobilenav{{display:none;gap:6px;overflow-x:auto;padding:8px 12px;border-bottom:1px solid var(--line);background:var(--bg);-webkit-overflow-scrolling:touch}}
+.mobilenav a{{white-space:nowrap;padding:6px 14px;border-radius:99px;border:1px solid var(--line);color:var(--muted);text-decoration:none;font-size:13.5px;font-weight:600;background:var(--surface)}}
+.mobilenav a.on{{background:var(--accent-soft);color:var(--accent);border-color:var(--accent-soft)}}
+@media(max-width:960px){{
+.shell{{display:block}}
+.rail{{display:none}}
+.brand{{display:block;font-weight:750;font-size:17px}}
+.mobilenav{{display:flex}}
+main{{padding:14px 12px 70px}}
+h1{{font-size:19px}}
+.tiles{{grid-template-columns:1fr 1fr}}
+.tile:last-child{{grid-column:span 2}}
+.mcards{{grid-template-columns:1fr}}
+.mgrid{{grid-template-columns:1fr}}
+.player{{top:50px;padding:10px;gap:8px;flex-wrap:nowrap}}
+.pbtn.sec{{display:none}}
+.wave{{min-width:100px}}
+.tr{{position:static;max-height:none;max-height:65vh}}
+.top{{padding:9px 12px}}
+.pill{{max-width:none;min-width:0}}
+.owner-head{{top:50px}}
+.trow{{grid-template-columns:44px 26px 1fr;gap:7px;padding:6px 6px}}
+.trow .txt{{font-size:14.5px}}
+.bubble{{max-width:92%}}
+.chat .bubble.q{{max-width:92%}}
+}}
 .tr{{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:8px;max-height:calc(100vh - 210px);overflow:auto;position:sticky;top:132px}}
 .trow{{display:grid;grid-template-columns:56px 30px 1fr;gap:10px;padding:7px 10px;border-radius:10px;align-items:baseline;position:relative}}
 .trow:hover{{background:var(--surface2)}}
@@ -930,6 +955,13 @@ pre.transcript{{white-space:pre-wrap;font:13.5px/1.6 ui-monospace,monospace;back
 <div class="top"><span class="brand">Huddle</span>
 <div class="pill" onclick="document.getElementById('pal').hidden=false">⌕ Search or jump… <span class="kbd" style="margin-left:auto">⌘K</span></div>
 <button id="themebtn" title="Light/dark">◐</button></div>
+<nav class="mobilenav">
+<a href="/" class="{on_home}">◷ Home</a>
+<a href="/tasks" class="{on_tasks}">✓ Tasks</a>
+<a href="/ask" class="{on_ask}">✦ Ask</a>
+<a href="/search" class="{on_search}">⌕ Search</a>
+<a href="/settings" class="{on_settings}">⚙ Settings</a>
+</nav>
 <main>{body}</main>
 </div></div>
 <div id="pal" hidden><div class="pal"><input id="palq" placeholder="Search or jump…"><div id="palr"></div></div></div>
