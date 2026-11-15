@@ -73,6 +73,19 @@ create table if not exists people (
   id integer primary key,
   name text not null unique
 );
+create table if not exists voices (
+  id integer primary key,
+  name text not null unique,
+  embedding text not null,
+  samples integer not null default 1,
+  updated text not null default ''
+);
+create table if not exists meeting_voices (
+  meeting_id integer not null references meetings(id) on delete cascade,
+  speaker text not null,
+  embedding text not null,
+  primary key (meeting_id, speaker)
+);
 create table if not exists settings (
   key text primary key,
   value text not null default ''
@@ -179,6 +192,11 @@ def rename_person(old, new):
     run("update action_items set owner=? where lower(owner)=lower(?)", (new, old))
     run("delete from people where lower(name)=lower(?)", (new,))
     run("update people set name=? where lower(name)=lower(?)", (new, old))
+    try:
+        run("update voices set name=? where lower(name)=lower(?)", (new, old))
+    except Exception:
+        # A voice profile already exists under the new name; keep that one.
+        run("delete from voices where lower(name)=lower(?)", (old,))
     return True
 
 
@@ -233,6 +251,45 @@ def fts_rebuild():
         conn.execute("insert into meetings_fts (rowid, title, summary, transcript) values (?,?,?,?)",
                      (m["id"], m["title"] or "", m["summary"] or "", m["transcript_text"] or ""))
     conn.commit()
+
+
+def voice_profiles():
+    rows = all_rows("select name, embedding, samples, updated from voices order by name")
+    return [{"name": r["name"], "embedding": json.loads(r["embedding"]),
+             "samples": r["samples"], "updated": r["updated"]} for r in rows]
+
+
+def voice_profile(name):
+    r = one("select name, embedding, samples, updated from voices where lower(name)=lower(?)", (name,))
+    if not r:
+        return None
+    return {"name": r["name"], "embedding": json.loads(r["embedding"]),
+            "samples": r["samples"], "updated": r["updated"]}
+
+
+def upsert_voice_profile(name, embedding, samples):
+    run("insert into voices (name, embedding, samples, updated) values (?,?,?,datetime('now','localtime'))"
+        " on conflict(name) do update set embedding=excluded.embedding,"
+        " samples=excluded.samples, updated=excluded.updated",
+        (name, json.dumps([round(x, 6) for x in embedding]), samples))
+
+
+def delete_voice_profile(name):
+    run("delete from voices where lower(name)=lower(?)", (name,))
+
+
+def save_meeting_voices(meeting_id, embeddings):
+    db_ = db()
+    db_.execute("delete from meeting_voices where meeting_id=?", (meeting_id,))
+    for speaker, emb in embeddings.items():
+        db_.execute("insert or replace into meeting_voices (meeting_id, speaker, embedding) values (?,?,?)",
+                    (meeting_id, speaker, json.dumps([round(x, 6) for x in emb])))
+    db_.commit()
+
+
+def meeting_voice(meeting_id, speaker):
+    r = one("select embedding from meeting_voices where meeting_id=? and speaker=?", (meeting_id, speaker))
+    return json.loads(r["embedding"]) if r else None
 
 
 def search(q, kind="all"):

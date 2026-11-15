@@ -11,6 +11,7 @@ import urllib.parse
 import database as store
 import summarize
 import transcribe
+import voices
 
 log = logging.getLogger("huddle")
 
@@ -210,6 +211,14 @@ class Watcher:
             segments, speaker_count = transcribe.label_speakers(wav, segments)
             if speaker_count:
                 store.log_event(meeting_id, f"Found {speaker_count} speakers")
+                embeddings = transcribe.speaker_embeddings(wav, segments)
+                if embeddings:
+                    store.save_meeting_voices(meeting_id, embeddings)
+                    mapping = voices.apply_to_segments(segments, embeddings)
+                    if mapping:
+                        store.log_event(
+                            meeting_id,
+                            "Recognised by voice: " + ", ".join(f"{k} is {v}" for k, v in mapping.items()))
             else:
                 store.log_event(meeting_id, "Speaker labeling skipped; transcript kept as-is")
                 speaker_count = 0
@@ -335,6 +344,28 @@ class Watcher:
         if not m or not os.path.isdir(os.path.join(self.clips_dir, m["folder"])):
             return []
         return sorted(os.listdir(os.path.join(self.clips_dir, m["folder"])))
+
+    def ensure_meeting_voices(self, meeting_id):
+        """Compute voice fingerprints for an older meeting on demand."""
+        existing = store.one("select count(*) c from meeting_voices where meeting_id=?", (meeting_id,))
+        if existing and existing["c"]:
+            return
+        rows = store.all_rows(
+            "select speaker, start, end from transcript_lines where meeting_id=?" , (meeting_id,))
+        rows = [r for r in rows if r["speaker"]]
+        src = self.recording_path(meeting_id)
+        if not rows or not src:
+            return
+        work = os.path.join(self.work_dir, f"voices-{meeting_id}")
+        try:
+            wav, _ = transcribe.convert(src, work)
+        except Exception:
+            log.exception("voice enrollment: convert failed")
+            return
+        emb = transcribe.speaker_embeddings(wav, rows)
+        if emb:
+            store.save_meeting_voices(meeting_id, emb)
+        shutil.rmtree(work, ignore_errors=True)
 
     def _to_errors(self, path, name, message):
         try:

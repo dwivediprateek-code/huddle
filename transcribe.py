@@ -120,6 +120,70 @@ def make_peaks(src, buckets=160):
     return peaks
 
 
+EMBED_CACHE = {}
+
+
+def speaker_embeddings(wav, segments, max_seconds=60):
+    """One embedding vector per diarised speaker, from their concatenated turns.
+
+    Returns {speaker label: [floats]}. Never raises: voice matching is optional.
+    """
+    try:
+        from pyannote.audio import Inference, Model
+        import numpy as np
+        import wave
+
+        model = EMBED_CACHE.get("model")
+        if model is None:
+            model = Model.from_pretrained(
+                "pyannote/wespeaker-voxceleb-resnet34-LM",
+                use_auth_token=os.environ.get("HF_TOKEN"))
+            EMBED_CACHE["model"] = model
+        inference = EMBED_CACHE.get("inference")
+        if inference is None:
+            inference = Inference(model, window="whole")
+            EMBED_CACHE["inference"] = inference
+
+        with wave.open(wav, "rb") as w:
+            rate = w.getframerate()
+            raw = w.readframes(w.getnframes())
+        audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+
+        by_speaker = {}
+        for seg in segments:
+            label = seg.get("speaker")
+            if not label:
+                continue
+            by_speaker.setdefault(label, []).append(seg)
+
+        import torch
+        out = {}
+        for label, segs in by_speaker.items():
+            pieces, total = [], 0
+            for seg in sorted(segs, key=lambda s: -((s["end"] or 0) - (s["start"] or 0))):
+                a = max(0, int((seg["start"] or 0) * rate))
+                b = min(len(audio), int((seg["end"] or 0) * rate))
+                if b - a < rate // 4:  # skip fragments under 250ms
+                    continue
+                piece = audio[a:b][: rate * 15]
+                pieces.append(piece)
+                total += len(piece)
+                if total >= rate * max_seconds:
+                    break
+            if not pieces:
+                continue
+            clip = np.concatenate(pieces)
+            emb = inference({"waveform": torch.from_numpy(clip).unsqueeze(0),
+                             "sample_rate": rate})
+            emb = np.asarray(emb).reshape(-1).astype(float)
+            norm = float(np.linalg.norm(emb)) or 1.0
+            out[label] = (emb / norm).tolist()
+        return out
+    except Exception as exc:  # noqa: BLE001
+        log.warning("voice embeddings skipped: %s", exc)
+        return {}
+
+
 def transcript_text(segments):
     parts = []
     for seg in segments:

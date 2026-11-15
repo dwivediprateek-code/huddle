@@ -533,6 +533,14 @@ def page_settings():
     style = store.get_setting("style", "general")
     style_opts = "".join(f"<option value='{k}' {'selected' if k == style else ''}>{v}</option>"
                          for k, v in summarize.STYLES.items())
+    profiles = store.voice_profiles()
+    voices_html = "".join(
+        f"<div class='act'><span class='chip ok'>voice</span><span>{avatar(p['name'])} "
+        f"<b>{esc(p['name'])}</b> <small class='muted'>{p['samples']} sample(s) · updated {esc(p['updated'][:10])}</small></span>"
+        f"<form method='post' action='/settings/voices/delete' style='margin-left:auto'>"
+        f"<input type='hidden' name='name' value=\"{esc(p['name'])}\">"
+        f"<button class='mini'>Forget</button></form></div>" for p in profiles) or \
+        "<p class='muted'>No voices yet. Name a speaker on any meeting and Huddle will remember their voice for the next one.</p>"
     body = f"""
 <h1>Settings</h1>
 <div class="card"><h3>Meeting template</h3>
@@ -549,6 +557,9 @@ def page_settings():
 <form method="post" action="/settings/vocab"><div class="row"><input type="text" name="vocab" class="wide"
  value="{esc(store.get_setting('vocabulary', ''))}" placeholder="Huddle, Prateek, pCloud"><button class="go">Save</button></div></form>
 <p class="sub" style="margin:8px 0 0">Names and jargon whispered to the model so it spells them right. Applies to new transcriptions.</p></div>
+
+<div class="card"><h3>Voices</h3>{voices_html}
+<p class="sub" style="margin:8px 0 0">When you name a speaker, Huddle stores their voice fingerprint and recognises them automatically in later meetings (needs a confident match, otherwise the speaker stays unnamed until you label them).</p></div>
 
 <div class="card"><h3>System</h3>{health_html}</div>
 <div class="card"><h3>Recent activity</h3>{ev_html}</div>
@@ -1154,6 +1165,8 @@ class Handler(BaseHTTPRequestHandler):
                     store.set_setting("vocabulary", (form.get("vocab") or [""])[0].strip())
                 elif parts[1] == "style":
                     store.set_setting("style", (form.get("style") or ["general"])[0].strip())
+                elif parts[1] == "voices" and len(parts) >= 3 and parts[2] == "delete":
+                    store.delete_voice_profile((form.get("name") or [""])[0])
                 return self._redirect("/settings")
             if len(parts) == 3 and parts[0] == "action" and parts[2] == "toggle" and parts[1].isdigit():
                 store.run("update action_items set done = 1 - done where id=?", (int(parts[1]),))
@@ -1174,6 +1187,18 @@ class Handler(BaseHTTPRequestHandler):
                     if speaker and name:
                         store.run("update transcript_lines set speaker=? where meeting_id=? and speaker=?",
                                   (name, mid, speaker))
+                        store.log_event(mid, f"Named {speaker} as {name}")
+
+                        def _enroll(mid=mid, speaker=speaker, name=name):
+                            try:
+                                WATCHER.ensure_meeting_voices(mid)
+                                emb = store.meeting_voice(mid, speaker)
+                                if emb:
+                                    voices.save_profile(name, emb)
+                                    store.log_event(mid, f"Voice profile saved for {name}")
+                            except Exception as exc:  # noqa: BLE001
+                                log.warning("voice enrollment failed: %s", exc)
+                        threading.Thread(target=_enroll, name="huddle-voice", daemon=True).start()
                         WATCHER.rewrite_markdown(mid)
                     return self._redirect(f"/meeting/{mid}")
                 if parts[2] == "title":

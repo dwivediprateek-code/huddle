@@ -166,11 +166,12 @@ def answer(question, excerpts, model):
     """Ask Huddle: one Ollama call over search-found excerpts, retry on empty."""
     body = "\n\n".join(excerpts)[:12000]
     prompt = ASK_PROMPT.format(question=question, body=body)
-    text = _chat(model, prompt, json_mode=False, num_predict=400)
+    # gemma4 spends tokens on hidden reasoning before answering; a tight cap
+    # leaves the visible response empty (done_reason=length).
+    text = _chat(model, prompt, json_mode=False, num_predict=1500)
     if not (text or "").strip():
-        # One retry with a shorter prompt: a jammed slot can return empty.
         text = _chat(model, ASK_PROMPT.format(question=question, body=body[:6000]),
-                     json_mode=False, num_predict=400)
+                     json_mode=False, num_predict=None)
     return (text or "").strip()
 
 
