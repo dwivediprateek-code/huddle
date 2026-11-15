@@ -12,7 +12,7 @@ CHUNK_CHARS = 6000  # ~1.5k tokens per chunk, well inside a 12b model's context
 
 PROMPT = """You are a meticulous meeting note taker. Read this part of a meeting transcript and answer in JSON only, no markdown fences, with these keys:
 title: a short meeting title (5 words or fewer), or null if this is only a fragment
-summary: 2-4 sentences on what was discussed and decided
+summary: 2-4 sentences on what was discussed and decided. Wrap the single most important phrase in each sentence in **double asterisks** (names, numbers, dates, decisions).
 decisions: list of strings, decisions that were made
 action_items: list of objects with keys "task" (a concrete verb-first task, not "someone should…"), "owner" (a person's name or role; use the exact names from the known-people list when the speaker matches), "due" (a date as YYYY-MM-DD, or empty)
 open_questions: list of strings, questions left unanswered or follow-ups raised
@@ -56,7 +56,7 @@ def _parse(text):
 
 def _merge(partials, model):
     prompt = """You are a meeting note taker. Below are notes extracted from consecutive parts of one meeting transcript. Merge them into one final JSON object with these keys:
-title (5 words or fewer), summary (one paragraph), decisions (list of strings),
+title (5 words or fewer), summary (one paragraph, with the key phrase in each sentence wrapped in **double asterisks**), decisions (list of strings),
 action_items (list of objects with keys "task", "owner", "due" — merge duplicates),
 open_questions (list of strings), topics (up to 6 short tags).
 Answer in JSON only, no markdown fences.

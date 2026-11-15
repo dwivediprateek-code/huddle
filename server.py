@@ -70,6 +70,30 @@ def avatar(name, size=""):
     return f"<span class='av {cls} {size}' title=\"{esc(name)}\">{esc(initials)}</span>"
 
 
+def person_tag(name):
+    cls = f"sp{sum(ord(c) for c in name.lower()) % SP_COLORS}"
+    return f"<span class='ptag {cls}'>{esc(name)}</span>"
+
+
+def decorate(text, people=None):
+    """Escape, then render **bold** and colour known people's names."""
+    s = esc(text or "")
+    s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
+    names = sorted({p for p in (people or []) if p and len(p) >= 3}, key=len, reverse=True)
+    for name in names:
+        en = re.escape(esc(name))
+        s = re.sub(rf"(?<![\w>])({en})(?![\w<])", person_tag(name), s, flags=re.I)
+    return s
+
+
+def people_for(meeting_id):
+    names = set(store.known_people())
+    for r in store.all_rows("select distinct speaker from transcript_lines where meeting_id=?", (meeting_id,)):
+        if r["speaker"] and not r["speaker"].startswith("Speaker"):
+            names.add(r["speaker"])
+    return sorted(names)
+
+
 def paragraphs(text, per=3):
     """Split prose into readable paragraphs of ~`per` sentences."""
     text = (text or "").strip()
@@ -79,21 +103,21 @@ def paragraphs(text, per=3):
     return [" ".join(sentences[i:i + per]) for i in range(0, len(sentences), per)]
 
 
-def summary_html(text):
+def summary_html(text, people=None):
     ps = paragraphs(text)
     if not ps:
         return "<p class='muted'>Not ready yet.</p>"
     out = []
     for i, p in enumerate(ps):
         cls = " class='lede'" if i == 0 else ""
-        out.append(f"<p{cls}>{esc(p)}</p>")
+        out.append(f"<p{cls}>{decorate(p, people)}</p>")
     return "".join(out)
 
 
-def icon_list(items, icon, cls):
+def icon_list(items, icon, cls, people=None):
     if not items:
         return ""
-    lis = "".join(f"<li><span class='ico'>{icon}</span><span>{esc(i)}</span></li>" for i in items)
+    lis = "".join(f"<li><span class='ico'>{icon}</span><span>{decorate(i, people)}</span></li>" for i in items)
     return f"<ul class='{cls}'>{lis}</ul>"
 
 
@@ -239,6 +263,7 @@ def page_home():
 
 
 def page_tasks(f="open"):
+    people = store.known_people()
     actions = store.open_actions()
     owners, done_rows = {}, []
     for a in actions:
@@ -257,7 +282,7 @@ def page_tasks(f="open"):
         shown += len(items)
         lis = "".join(
             f"<div class=\"act{' overdue' if a['overdue'] else ''}\">"
-            f"<span class='cbx' data-act='{a['id']}'></span><span>{esc(a['task'])}"
+            f"<span class='cbx' data-act='{a['id']}'></span><span>{decorate(a['task'], people)}"
             + (f" <span class='chip bad'>due {esc(a['due'])}</span>" if a["overdue"] else
                f" <span class='chip'>due {esc(a['due'])}</span>" if a["due"] else "")
             + f" — <a href=\"/meeting/{a['meeting_id']}\">{esc(a['title']) or esc(a['source_name'])}</a></span></div>"
@@ -350,7 +375,7 @@ def page_ask(qs):
                 ans = f"The model call failed: {exc}"
             if not (ans or "").strip():
                 ans = "The model returned an empty answer. Try rephrasing the question."
-            text = esc(ans)
+            text = decorate(ans)
             title_to_mid = {e["title"]: e["mid"] for e in excerpts}
 
             def cite(mo):
@@ -464,18 +489,19 @@ def page_meeting(mid):
                    f"<button class='go'>Retry this recording</button></form>" if m["status"] == "error" else "")
                 + f"<div class='evs'>{timeline}</div></div>")
     else:
+        people = people_for(mid)
         act_html = "<div class='acts'>" + "".join(
             f"<div class='act'><span class='cbx {'on' if a['done'] else ''}' data-act='{a['id']}'>{'✓' if a['done'] else ''}</span>"
-            f"<span class='atask'><span class=\"{'strike' if a['done'] else ''}\">{esc(a['task'])}</span>"
+            f"<span class='atask'><span class=\"{'strike' if a['done'] else ''}\">{decorate(a['task'], people)}</span>"
             + (f"<span class='ameta'>{avatar(a['owner'])} {esc(a['owner'])}</span>" if a["owner"] else "")
             + (f"<span class='chip'>due {esc(a['due'])}</span>" if a["due"] else "")
             + "</span></div>" for a in acts) + "</div>"
         if not acts:
             act_html = "<p class='muted'>No action items were found.</p>"
         left = f"""
-<div class="pane summary-pane"><h3>Summary</h3><div class="summary">{summary_html(m['summary'])}</div></div>
-{('<div class="pane"><h3>Decisions</h3>' + icon_list(decisions, '✓', 'decisions') + '</div>') if decisions else ''}
-{('<div class="pane"><h3>Open questions</h3>' + icon_list(questions, '?', 'questions') + '</div>') if questions else ''}
+<div class="pane summary-pane"><h3>Summary</h3><div class="summary">{summary_html(m['summary'], people)}</div></div>
+{('<div class="pane"><h3>Decisions</h3>' + icon_list(decisions, '✓', 'decisions', people) + '</div>') if decisions else ''}
+{('<div class="pane"><h3>Open questions</h3>' + icon_list(questions, '?', 'questions', people) + '</div>') if questions else ''}
 <div class="pane"><h3>Action items</h3>{act_html}</div>
 {talk_html}
 {clips_html}"""
@@ -989,7 +1015,10 @@ ul.plain{{margin:6px 0;padding-left:20px}}
 .atask{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:14.5px}}
 .ameta{{display:inline-flex;gap:6px;align-items:center;font-size:13px;color:var(--muted)}}
 .errline{{color:var(--bad);font-size:14px;margin:6px 0}}
-.summary-pane h3{{margin-bottom:10px}}
+strong{{font-weight:700}}
+.ptag{{border-radius:5px;padding:0 4px;font-weight:650;background:color-mix(in srgb,currentColor 10%,transparent);white-space:nowrap}}
+.ptag.sp0{{color:var(--sp0)}}.ptag.sp1{{color:var(--sp1)}}.ptag.sp2{{color:var(--sp2)}}.ptag.sp3{{color:var(--sp3)}}
+.ptag.sp4{{color:var(--sp4)}}.ptag.sp5{{color:var(--sp5)}}.ptag.sp6{{color:var(--sp6)}}.ptag.sp7{{color:var(--sp7)}}
 .owner-head{{display:flex;gap:10px;align-items:center;justify-content:space-between;position:sticky;top:58px;background:var(--surface);z-index:2;padding-bottom:6px;border-bottom:1px solid var(--line);margin-bottom:4px}}
 .owner{{cursor:pointer;display:inline-flex;gap:8px;align-items:center;border-radius:8px;padding:2px 6px}}
 .owner:hover{{background:var(--accent-soft)}}
