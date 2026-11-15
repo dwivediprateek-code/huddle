@@ -11,6 +11,7 @@ OLLAMA_URL = os.environ.get("HUDDLE_OLLAMA_URL", "http://127.0.0.1:11434")
 CHUNK_CHARS = 6000  # ~1.5k tokens per chunk, well inside a 12b model's context
 
 PROMPT = """You are an expert meeting analyst building a permanent record for someone who was not there. Read this part of a transcript and answer in JSON only, no markdown fences, with these keys:
+title: a specific working title for the meeting (6 words or fewer), or null for a fragment
 headline: one sentence capturing the most important outcome or statement in this part, or null
 summary: 2-3 sentences: what was said, what was concluded, why it matters
 insights: up to 2 observations that add interpretation beyond the facts — patterns, risks, implications, strengths or concerns — each grounded in the text
@@ -59,7 +60,7 @@ def _parse(text):
 
 def _merge(partials, model, style=""):
     style_line = (STYLES.get(style) or style or "").strip()
-    prompt = """You are writing the permanent record of a meeting for someone who was not there. Below are detailed notes extracted from consecutive parts of one transcript. Merge them into one final JSON object with these keys:
+    prompt_tpl = """You are writing the permanent record of a meeting for someone who was not there. Below are detailed notes extracted from consecutive parts of one transcript. Merge them into one final JSON object with these keys:
 title: specific and descriptive, at most 6 words, never generic like "discussion" or "meeting"
 headline: one sentence that captures the single most important outcome
 summary: one paragraph of 3-5 sentences: what happened, what was decided, why it matters. Wrap the most important phrase in each sentence in **double asterisks**.
@@ -71,27 +72,36 @@ quotes: up to 3 notable verbatim quotes
 topics: up to 6 short tags
 Rules: be specific — keep names, numbers, dates, technologies. Never write "discussed X" without its conclusion. No filler, no hedging, no invented facts. JSON only, no markdown fences.
 Notes:
-{body}""".format(body=json.dumps(partials, ensure_ascii=False)[:40000])
-    if style_line:
-        prompt += "\nContext: " + style_line
-    try:
-        data = _parse(_chat(model, prompt))
-    except Exception:
-        return _merge_naive(partials)
-    return normalize(data)
+{body}"""
+    payload = json.dumps(partials, ensure_ascii=False)
+    # Long payloads can make the model return an empty object: try shrinking.
+    for cap in (16000, 7000):
+        prompt = prompt_tpl.format(body=payload[:cap])
+        if style_line:
+            prompt += "\nContext: " + style_line
+        try:
+            data = _parse(_chat(model, prompt))
+            if data.get("summary"):
+                return normalize(data)
+            log.warning("merge returned no summary at %d chars; retrying smaller", cap)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("merge failed at %d chars: %s", cap, exc)
+    log.warning("merge exhausted; composing from chunk notes")
+    return _merge_naive(partials)
 
 
 def _merge_naive(partials):
     merged = {"title": "", "headline": "", "summary": "", "insights": [], "decisions": [],
-              "action_items": [], "open_questions": [], "topics": [], "quotes": []}
+              "action_items": [], "open_questions": [], "topics": [], "quotes": [], "notes": []}
     seen_tasks = set()
     for p in partials:
         if not merged["title"]:
             merged["title"] = p.get("title") or ""
         if not merged["headline"]:
             merged["headline"] = p.get("headline") or ""
-        merged["summary"] = (merged["summary"] + " " + (p.get("summary") or "")).strip()
-        for k in ("decisions", "open_questions", "topics", "insights", "quotes"):
+        if p.get("summary"):
+            merged["summary"] = (merged["summary"] + " " + p["summary"]).strip()
+        for k in ("decisions", "open_questions", "topics", "insights", "quotes", "notes"):
             for v in p.get(k) or []:
                 if v and v not in merged[k]:
                     merged[k].append(v)
@@ -103,6 +113,10 @@ def _merge_naive(partials):
     merged["topics"] = merged["topics"][:6]
     merged["insights"] = merged["insights"][:5]
     merged["quotes"] = merged["quotes"][:3]
+    if not merged["summary"]:
+        merged["summary"] = " ".join(merged["notes"][:8])
+    if not merged["title"]:
+        merged["title"] = (merged["headline"] or (merged["topics"][0] if merged["topics"] else ""))[:60]
     return normalize(merged)
 
 
@@ -112,6 +126,11 @@ def normalize(data):
     out["title"] = str(data.get("title") or "").strip()[:120]
     out["headline"] = str(data.get("headline") or "").strip()[:300]
     out["summary"] = str(data.get("summary") or "").strip()
+    out["notes"] = [str(d).strip() for d in (data.get("notes") or []) if str(d).strip()][:12]
+    if not out["summary"] and out["notes"]:
+        out["summary"] = " ".join(out["notes"][:8])
+    if not out["title"]:
+        out["title"] = (out["headline"] or out["summary"])[:60].strip(" .")
     out["insights"] = [str(d).strip() for d in (data.get("insights") or []) if str(d).strip()][:5]
     out["quotes"] = [str(d).strip() for d in (data.get("quotes") or []) if str(d).strip()][:3]
     out["decisions"] = [str(d).strip() for d in (data.get("decisions") or []) if str(d).strip()]
