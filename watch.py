@@ -244,6 +244,14 @@ class Watcher:
         store.run("update meetings set archive=? where id=?",
                   (os.path.basename(path), meeting_id))
         shutil.rmtree(work, ignore_errors=True)
+        try:
+            peaks_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "media", "peaks")
+            os.makedirs(peaks_dir, exist_ok=True)
+            peaks = transcribe.make_peaks(path)
+            with open(os.path.join(peaks_dir, f"{meeting_id}.json"), "w") as f:
+                json.dump(peaks, f)
+        except Exception as exc:  # noqa: BLE001 - waveform is cosmetic
+            log.warning("peaks failed: %s", exc)
         store.log_event(meeting_id, "Done")
 
     def folder_for(self, name):

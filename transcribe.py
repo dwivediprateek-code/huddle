@@ -104,6 +104,22 @@ def label_speakers(wav, segments, min_speakers=1, max_speakers=8):
         return segments, 0
 
 
+def make_peaks(src, buckets=160):
+    """Waveform peaks for the player: bucketed max amplitude via ffmpeg."""
+    import array
+    out = subprocess.run(
+        ["ffmpeg", "-i", src, "-ac", "1", "-ar", "8000", "-f", "f32le", "-"],
+        capture_output=True, check=True)
+    data = array.array("f")
+    data.frombytes(out.stdout[:buckets * 50 * 4])
+    peaks = []
+    for i in range(buckets):
+        chunk = data[i * 50:(i + 1) * 50]
+        m = max((abs(x) for x in chunk), default=0.0)
+        peaks.append(round(min(1.0, m * 1.4), 3))
+    return peaks
+
+
 def transcript_text(segments):
     parts = []
     for seg in segments:

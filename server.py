@@ -1,4 +1,7 @@
-"""Huddle server: the web app on 127.0.0.1 and the process entry point."""
+"""Huddle server: the web app on 127.0.0.1 and the process entry point.
+
+Design system: see UI-001-DESIGN-SYSTEM.md and design-preview.html.
+"""
 import html
 import json
 import logging
@@ -7,14 +10,17 @@ import re
 import shutil
 import sys
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs, unquote
+from urllib.parse import urlparse, parse_qs
 
 import database as store
 import summarize
+import transcribe
 from watch import Watcher
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+
 
 def load_env():
     """Read .env from this folder; real environment wins."""
@@ -27,6 +33,7 @@ def load_env():
                     os.environ.setdefault(key.strip(), value.strip().strip('"'))
     except FileNotFoundError:
         pass
+
 
 load_env()
 
@@ -48,129 +55,286 @@ def esc(t):
     return html.escape(str(t or ""))
 
 
+# ---- shared fragments -------------------------------------------------------
+
+SP_COLORS = 8
+
+
+def avatar(name, size=""):
+    name = (name or "").strip()
+    if not name:
+        return ""
+    words = [w for w in re.split(r"[\s\-_]+", name) if w]
+    initials = (words[0][0] + (words[1][0] if len(words) > 1 else words[0][1:2])).upper()
+    cls = f"sp{sum(ord(c) for c in name.lower()) % SP_COLORS}"
+    return f"<span class='av {cls} {size}' title=\"{esc(name)}\">{esc(initials)}</span>"
+
+
 def status_chip(m):
     if m["status"] == "done":
         return '<span class="chip ok">done</span>'
     if m["status"] == "error":
         return '<span class="chip bad" title="' + esc(m["error"]) + '">error</span>'
-    return '<span class="chip work">' + esc(m["detail"] or m["status"]) + '</span>'
+    return '<span class="chip work"><span class="spin">◌</span> ' + esc(m["detail"] or m["status"]) + '</span>'
 
 
-PAGE = """<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Huddle</title><style>
-:root{{--ink:#1a1c1e;--mut:#6b7075;--line:#e4e6e9;--bg:#fafafa;--card:#fff;--acc:#2f6f4f}}
-*{{box-sizing:border-box}} body{{margin:0;font:16px/1.55 system-ui,sans-serif;color:var(--ink);background:var(--bg)}}
-header{{background:var(--card);border-bottom:1px solid var(--line);padding:14px 22px;display:flex;gap:18px;align-items:center}}
-header h1{{font-size:18px;margin:0}} header h1 span{{color:var(--acc)}}
-header nav a{{color:var(--mut);text-decoration:none;margin-right:14px}}
-header nav a.on{{color:var(--ink);font-weight:600}}
-main{{max-width:900px;margin:0 auto;padding:22px 16px 60px}}
-a{{color:var(--acc)}}
-.chip{{font-size:12px;padding:2px 9px;border-radius:99px;background:#eee;color:var(--mut);white-space:nowrap}}
-.chip.ok{{background:#e3f2e9;color:#20623f}} .chip.bad{{background:#fbe4e4;color:#8f2020}} .chip.work{{background:#eef;}}
-.card{{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px;margin:14px 0}}
-.muted{{color:var(--mut)}} small{{color:var(--mut)}}
-.mgrid{{display:grid;grid-template-columns:minmax(320px,1fr) minmax(340px,1.15fr);gap:16px;align-items:start}}
-@media(max-width:940px){{.mgrid{{display:block}} .mright{{max-height:none}}}}
-.mright{{position:sticky;top:12px;max-height:calc(100vh - 88px);overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}}
-audio{{width:100%;margin:0 0 10px}}
-.tline{{padding:6px 8px;border-radius:8px;cursor:pointer}}
-.tline:hover{{background:#f0f2f1}}
-.tline.now{{background:#e8f1ec}}
-.tline.hidden{{display:none}}
-.spk{{cursor:pointer;border-radius:6px;padding:0 4px}}
-.spk:hover{{background:#e3f2e9}}
-mark{{background:#ffe9a8;padding:0 2px;border-radius:3px}}
-.bar{{flex:1;height:10px;background:#eef0ef;border-radius:99px;overflow:hidden;max-width:320px}}
-.bar div{{height:100%;background:var(--acc)}}
-.clipbtn{{border:none;background:none;cursor:pointer;font-size:14px;padding:2px 5px;color:var(--mut)}}
-.clipbtn:hover{{color:var(--acc)}}
-.tline.pickstart .ts{{color:var(--acc);font-weight:700}}
-.owner{{cursor:pointer;border-radius:6px;padding:0 4px}}
-.owner:hover{{background:#e3f2e9}}
-li.overdue{{color:#8f2020;font-weight:600}}
-li.overdue .badge{{font-weight:400}}
-table{{width:100%;border-collapse:collapse}} td,th{{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:top}}
-tr.meet td{{cursor:pointer}} tr.meet:hover{{background:#f4f6f5}}
-input[type=search],input[type=text]{{padding:9px 12px;border:1px solid var(--line);border-radius:9px;font-size:15px;width:100%}}
-button{{padding:8px 14px;border:1px solid var(--line);border-radius:9px;background:var(--card);cursor:pointer;font-size:14px}}
-button.go{{background:var(--acc);color:#fff;border-color:var(--acc)}}
-.done{{opacity:.55;text-decoration:line-through}}
-.acts li{{margin:7px 0;list-style:none}}
-.acts{{padding:0}}
-.ts{{color:var(--mut);font-variant-numeric:tabular-nums;font-size:13px}}
-.spk{{font-weight:600;color:var(--acc)}}
-pre.transcript{{white-space:pre-wrap;font:14px/1.6 ui-monospace,monospace;background:#f4f5f4;padding:14px;border-radius:10px;overflow-x:auto}}
-.notice{{border-left:4px solid #d9a13c;background:#fdf6e7;padding:10px 14px;border-radius:8px;margin:12px 0}}
-h2{{font-size:16px;margin:22px 0 8px}} h3{{margin:16px 0 4px;font-size:15px}}
-.row{{display:flex;gap:10px;flex-wrap:wrap;align-items:center}}
-.badge{{background:#f1f2f2;border-radius:8px;padding:2px 9px;font-size:13px;color:var(--mut)}}
-@media(max-width:600px){{main{{padding:14px 10px 50px}}}}
-</style></head><body>
-<header><h1>Huddle<span>.</span></h1>
-<nav><a href="/" class="{nav_home}">Meetings</a><a href="/tasks" class="{nav_tasks}">Tasks</a><a href="/ask" class="{nav_ask}">Ask</a><a href="/search" class="{nav_search}">Search</a><a href="/settings" class="{nav_settings}">Settings</a></nav></header>
-<main>{body}</main></body></html>"""
+def empty_state(glyph, title, text, action=""):
+    a = f"<a class='btn go' href='{action[0]}'>{action[1]}</a>" if action else ""
+    return (f"<div class='empty'><div class='eg'>{glyph}</div><b>{title}</b>"
+            f"<p class='muted'>{text}</p>{a}</div>")
+
+
+def speakers_of(meeting_id, limit=3):
+    rows = store.all_rows(
+        "select speaker, sum(end-start) sec from transcript_lines where meeting_id=? and speaker!=''"
+        " group by speaker order by sec desc limit ?", (meeting_id, limit))
+    return [r["speaker"] for r in rows]
+
+
+def nav_counts():
+    meetings = store.one("select count(*) c from meetings")["c"]
+    tasks = store.one("select count(*) c from action_items where done=0")["c"]
+    return meetings, tasks
+
+
+def page_shell(body, nav="home"):
+    _, tasks = nav_counts()
+    return PAGE.format(body=body,
+                       on_home=("on" if nav == "home" else ""),
+                       on_tasks=("on" if nav == "tasks" else ""),
+                       on_ask=("on" if nav == "ask" else ""),
+                       on_search=("on" if nav == "search" else ""),
+                       on_settings=("on" if nav == "settings" else ""),
+                       cnt_tasks=f"<span class='cnt'>{tasks}</span>")
 
 
 def layout(body, nav="home"):
-    return PAGE.format(body=body, **{f"nav_{k}": ("on" if k == nav else "") for k in ("home", "tasks", "ask", "search", "settings")})
+    return page_shell(body, nav)
 
 
-def page_home(qs):
-    meetings = store.all_rows("select * from meetings order by id desc limit 200")
+# ---- pages ------------------------------------------------------------------
+
+def page_home():
+    meetings = store.all_rows("select * from meetings order by id desc limit 12")
     pending = [m for m in meetings if m["status"] in ("queued", "working")]
     inbox_files = 0
     try:
         inbox_files = len([n for n in os.listdir(WATCHER.watch_dir) if not n.startswith(".")])
     except OSError:
         pass
-    rows = []
-    for m in meetings:
-        acts = store.db().execute("select count(*) c from action_items where meeting_id=? and done=0",
-                                  (m["id"],)).fetchone()["c"]
-        when = m["created"][:16]
-        rows.append(
-            f'<tr class="meet" onclick="location.href=\'/meeting/{m["id"]}\'">'
-            f'<td><b>{esc(m["title"]) or esc(m["source_name"])}</b><br><small class="muted">{esc(when)} · {esc(m["source_name"])}</small></td>'
-            f'<td class="muted">{esc(m["duration"] and f"{int(m["duration"]//60)} min")}</td>'
-            f'<td>{"⚠️ " + str(acts) + " open" if acts and m["status"]=="done" else ""}</td>'
-            f'<td>{status_chip(m)}</td></tr>')
     notice = ""
     if not summarize.ollama_ok(WATCHER.llm_model):
-        notice = f'<div class="notice">Ollama is not answering at 127.0.0.1:11434, or {esc(WATCHER.llm_model)} is not pulled. Summaries will fail until it is running.</div>'
+        notice += f'<div class="notice">Ollama is not answering at 127.0.0.1:11434, or {esc(WATCHER.llm_model)} is not pulled. Summaries will fail until it is running.</div>'
     if not os.path.isdir(WATCHER.watch_dir):
         notice += f'<div class="notice">The watch folder does not exist yet: <b>{esc(WATCHER.watch_dir)}</b>. Create it (or let pCloud sync) and drop recordings there.</div>'
+
+    if not meetings:
+        return page_shell(notice + empty_state(
+            "◷", "No meetings yet",
+            f"Drop a recording into <b>{esc(WATCHER.watch_dir)}</b> in pCloud. Huddle transcribes it, "
+            "labels the speakers, and writes the summary here and into your pCloud folder.",
+            ("/settings", "Check the setup")), nav="home")
+
+    # tiles
+    import datetime
+    week_ago = (datetime.date.today() - datetime.timedelta(days=7)).strftime("%Y-%m-%d %H:%M")
+    n_week = store.one("select count(*) c from meetings where status='done' and created >= ?",
+                       (week_ago,))["c"]
+    acts = store.open_actions()
+    open_n = len([a for a in acts if not a["done"]])
+    overdue_n = len([a for a in acts if a["overdue"]])
+    talk_total = store.one(
+        "select cast(coalesce(sum(l.end-l.start),0) as int) s from transcript_lines l"
+        " join meetings m on m.id=l.meeting_id where m.status='done'")["s"]
+
+    # needs attention
+    attn = []
+    for a in acts:
+        if a["overdue"]:
+            attn.append(f"<div class='act'><span class='cbx' data-act='{a['id']}'></span>"
+                        f"<span>{esc(a['task'])} <span class='chip bad'>overdue · {esc(a['owner'] or 'no owner')}</span>"
+                        f" — <a href=\"/meeting/{a['meeting_id']}\">{esc(a['title']) or esc(a['source_name'])}</a></span></div>")
+    for m in meetings:
+        if m["status"] == "error":
+            attn.append(f"<div class='act'><span class='chip bad'>error</span><span>"
+                        f"<a href=\"/meeting/{m['id']}\">{esc(m['title']) or esc(m['source_name'])}</a> — "
+                        f"{esc((m['error'] or '')[:90])} "
+                        f"<form style='display:inline' method='post' action='/meeting/{m['id']}/retry'>"
+                        f"<button class='mini'>Retry</button></form></span></div>")
+    attn_html = (f"<div class='card'><h3>Needs attention</h3>{''.join(attn)}</div>" if attn else "")
+
+    cards = []
+    for m in meetings:
+        acts_open = store.db().execute(
+            "select count(*) c from action_items where meeting_id=? and done=0", (m["id"],)).fetchone()["c"]
+        avs = "".join(avatar(s, "sm") for s in speakers_of(m["id"]))
+        title = esc(m["title"]) or esc(m["source_name"])
+        if m["status"] == "working":
+            inner = (f"<div class='sk' style='width:85%'></div><div class='sk' style='width:65%'></div>"
+                     f"<div class='sk' style='width:75%'></div>")
+            meta = f"<span class='meta'><span class='chip work'><span class='spin'>◌</span> {esc(m['detail'] or 'working')}</span></span>"
+        else:
+            inner = f"<p>{esc((m['summary'] or '')[:220])}</p>"
+            meta = (f"<span class='meta'><span class='chip {'ok' if m['status']=='done' else 'bad'}\">"
+                    f"{m['status']}</span>"
+                    + (f" · {int(m['duration']//60)} min" if m["duration"] else "")
+                    + (f" · <span class='avatars'>{avs}</span>" if avs else "")
+                    + (f" · ⚠ {acts_open} open" if acts_open else "")
+                    + f" · {esc(m['created'][:10])}</span>")
+        cards.append(f"<div class='mcard' onclick=\"location.href='/meeting/{m['id']}'\">"
+                     f"<b>{title}</b>{inner}{meta}</div>")
+
     topic_list = [t.strip() for t in store.get_setting("topics", "").split(",") if t.strip()]
     topics_html = ""
-    if topic_list and meetings:
+    if topic_list:
         week = store.all_rows(
-            "select transcript_text from meetings where status='done' and created >="
-            " datetime('now', 'localtime', '-7 days')")
+            "select transcript_text from meetings where status='done' and created >= ?", (week_ago,))
         corpus = " ".join(r["transcript_text"].lower() for r in week)
         chips = "".join(
-            f"<a class='badge' href=\"/search?q={esc(t)}&kind=transcripts\">{esc(t)} × {corpus.count(t.lower())}</a>"
+            f"<a class='chip' href=\"/search?q={esc(t)}&kind=transcripts\">{esc(t)} × {corpus.count(t.lower())}</a> "
             for t in topic_list)
-        topics_html = f"<div class='card'><b>Topics this week</b><br>{chips}</div>"
-    body = notice + topics_html + f"""
-<div class="card"><div class="row">
-<form action="/search" method="get" style="flex:1"><input type="search" name="q" placeholder="Search meetings…"></form>
-<a href="/ask" class="badge">Ask Huddle →</a>
+        topics_html = f"<div class='card'><h3>Topics this week</h3>{chips}</div>"
+
+    body = notice + f"""
+<h1>Good day</h1><div class="sub">{esc(datetime.date.today().strftime('%A, %d %b'))} · {inbox_files} file(s) waiting in the Inbox · {len(pending)} processing</div>
+<div class="tiles">
+  <div class="tile" onclick="location.href='/'"><div class="n">{n_week}</div><div class="l">Meetings this week</div></div>
+  <div class="tile" onclick="location.href='/tasks'"><div class="n">{open_n}{' <em>' + str(overdue_n) + ' overdue</em>' if overdue_n else ''}</div><div class="l">Open action items</div></div>
+  <div class="tile"><div class="n">{talk_total // 3600}h {talk_total % 3600 // 60}m</div><div class="l">Talk time captured</div></div>
 </div>
-<p class="muted" style="margin:10px 0 0">Watching <b>{esc(WATCHER.watch_dir)}</b> · {inbox_files} file(s) in the inbox · {len(pending)} processing now</p></div>
-<table><tr><th>Meeting</th><th>Length</th><th>Actions</th><th>Status</th></tr>
-{''.join(rows) if rows else '<tr><td colspan="4" class="muted">No meetings yet. Drop a recording into the Inbox folder in pCloud.</td></tr>'}</table>"""
-    return layout(body)
+{attn_html}
+<div class="card"><h3>Recent meetings</h3><div class="mcards">{'' .join(cards)}</div></div>
+{topics_html}"""
+    return page_shell(body, nav="home")
+
+
+def page_tasks(f="open"):
+    actions = store.open_actions()
+    owners, done_rows = {}, []
+    for a in actions:
+        (done_rows if a["done"] else owners.setdefault(a["owner"] or "(no owner)", [])).append(a)
+    kinds = [("open", "Open"), ("overdue", "Overdue"), ("all", "Everything"), ("done", "Done")]
+    chips = " ".join(f"<a class='chip {'on' if k == f else ''}' href='/tasks?f={k}'>{label}</a>"
+                     for k, label in kinds)
+    secs = []
+    shown = 0
+    for owner in sorted(owners, key=lambda o: (o == "(no owner)", o.lower())):
+        items = sorted(owners[owner], key=lambda a: (not a["overdue"], a["due"] or "9999-99-99"))
+        if f == "overdue":
+            items = [a for a in items if a["overdue"]]
+        if not items:
+            continue
+        shown += len(items)
+        lis = "".join(
+            f"<div class=\"act{' overdue' if a['overdue'] else ''}\">"
+            f"<span class='cbx' data-act='{a['id']}'></span><span>{esc(a['task'])}"
+            + (f" <span class='chip bad'>due {esc(a['due'])}</span>" if a["overdue"] else
+               f" <span class='chip'>due {esc(a['due'])}</span>" if a["due"] else "")
+            + f" — <a href=\"/meeting/{a['meeting_id']}\">{esc(a['title']) or esc(a['source_name'])}</a></span></div>"
+            for a in items)
+        secs.append(f"<div class='card'><div class='owner-head'>"
+                    f"<span class='owner' data-owner=\"{esc(owner)}\" title='Click to rename'>"
+                    f"{avatar(owner, 'sm')} <b>{esc(owner)}</b></span>"
+                    f"<span class='chip'>{len(items)} open</span></div>{lis}</div>")
+    if f != "done" and not secs:
+        secs.append(empty_state("✓", "Nothing open",
+                                "Drop a recording in the Inbox and Huddle will find the actions."))
+    done_html = ""
+    if f in ("done", "all") and done_rows:
+        lis = "".join(
+            f"<div class='act'><span class='cbx on' data-act='{a['id']}'>✓</span>"
+            f"<span class='strike'>{esc(a['task'])}</span>"
+            f"<a href='/meeting/{a['meeting_id']}'>{esc(a['title']) or esc(a['source_name'])}</a></div>"
+            for a in done_rows[-50:])
+        done_html = f"<div class='card'><h3>Done</h3>{lis}</div>"
+    body = (f"<div class='row' style='justify-content:space-between'><h1>Tasks</h1>"
+            f"<form method='post' action='/digest'><button class='go'>Write this week's digest</button></form></div>"
+            f"<div class='row' style='margin:10px 0'>{chips}</div>"
+            + "".join(secs) + done_html)
+    return page_shell(body, nav="tasks")
+
+
+def page_ask(qs):
+    q = (qs.get("q", [""])[0] or "").strip()
+    form = ("<form action='/ask' method='get' class='askbar'><input type='search' name='q' "
+            f"placeholder='Ask about any meeting…' value=\"{esc(q)}\">"
+            "<button class='pbtn' type='submit'>↑</button></form>")
+    head = "<h1>Ask Huddle</h1><div class='sub'>Answers come only from your transcripts, with citations. Nothing leaves this computer.</div>"
+    if not q:
+        return page_shell(head + form, nav="ask")
+    chat = [f"<div class='bubble q'>{esc(q)}</div>"]
+    if not summarize.ollama_ok(WATCHER.llm_model):
+        chat.append("<div class='bubble a'>Ollama is not answering right now, so Huddle cannot answer. Start Ollama and ask again.</div>")
+    else:
+        like = f"%{q}%"
+        rows = store.all_rows(
+            "select m.id, m.title, l.start, l.text from transcript_lines l"
+            " join meetings m on m.id = l.meeting_id"
+            " where l.text like ? and m.status='done' order by m.id desc limit 60", (like,))
+        excerpts, by_title = [], {}
+        for r in rows:
+            title = r["title"] or "Meeting"
+            if r["id"] not in by_title:
+                by_title[title] = r["id"]
+                excerpts.append({"mid": r["id"], "title": title, "lines": []})
+            if len(excerpts[-1]["lines"]) < 12:
+                excerpts[-1]["lines"].append(f"[{transcribe.format_ts(r['start'])}] {r['text']}")
+        if not excerpts:
+            chat.append("<div class='bubble a'>No transcript mentions that. Try another wording, or check the Search page.</div>")
+        else:
+            blocks = [f"=== {e['title']} ===\n" + "\n".join(e["lines"]) for e in excerpts]
+            try:
+                ans = summarize.answer(q, blocks, WATCHER.llm_model)
+            except Exception as exc:  # noqa: BLE001
+                ans = f"The model call failed: {exc}"
+            text = esc(ans)
+            def cite(mo):
+                title, ts = mo.group(1), mo.group(2)
+                mid = by_title.get(html.unescape(title))
+                if not mid:
+                    return mo.group(0)
+                return (f"<a class='cite' href='/meeting/{mid}'>▦ {title}, {ts}</a>")
+            text = re.sub(r"\[([^,\]]+), (\d{2}:\d{2}:\d{2})\]", cite, text)
+            cites = " ".join(f"<a class='cite' href='/meeting/{e['mid']}'>▦ {esc(e['title'])}</a>"
+                             for e in excerpts)
+            chat.append(f"<div class='bubble a'>{text}<div class='cites'>{cites}</div></div>")
+    body = head + f"<div class='chat'>{''.join(chat)}</div>" + form
+    return page_shell(body, nav="ask")
+
+
+def page_search(qs):
+    q = (qs.get("q", [""])[0] or "").strip()
+    kind = (qs.get("kind", ["all"])[0] or "all")
+    kinds = [("all", "Everything"), ("transcripts", "Transcripts"), ("decisions", "Decisions"),
+             ("questions", "Questions"), ("actions", "Action items")]
+    chips = " ".join(f"<a class='chip {'on' if k == kind else ''}' href=\"/search?q={esc(q)}&kind={k}\">{label}</a>"
+                     for k, label in kinds)
+    head = (f"<h1>Search</h1><form action='/search' method='get' class='askbar'>"
+            f"<input type='search' name='q' placeholder='Search everything…' value=\"{esc(q)}\">"
+            f"<input type='hidden' name='kind' value=\"{esc(kind)}\">"
+            f"<button class='pbtn' type='submit'>⌕</button></form>"
+            f"<div class='row' style='margin:12px 0'>{chips}</div>")
+    if q:
+        hits = store.search(q, kind)
+        if hits:
+            body = head + "".join(
+                f"<div class='mcard' onclick=\"location.href='/meeting/{h['id']}'\"><b>{esc(h['title']) or 'Meeting'}</b> "
+                f"<span class='chip'>{h['kind']}</span> <small class='muted'>{esc(h['created'][:16])}</small>"
+                f"<p>…{esc(h['snippet'])}…</p></div>" for h in hits)
+        else:
+            body = head + empty_state("⌕", "Nothing found",
+                                      "Try another wording — search looks inside transcripts, decisions, questions, and action items.")
+        return page_shell(body, nav="search")
+    return page_shell(head, nav="search")
 
 
 def page_meeting(mid):
     m = store.one("select * from meetings where id=?", (mid,))
     if not m:
-        return layout("<div class='card'>That meeting is gone.</div>")
+        return page_shell("<div class='empty'><b>That meeting is gone.</b></div>", nav="home")
     acts = store.all_rows("select * from action_items where meeting_id=? order by position", (mid,))
     lines = store.all_rows("select * from transcript_lines where meeting_id=? order by position", (mid,))
     events = store.all_rows("select * from events where meeting_id=? order by id", (mid,))
-    import transcribe as tr
     decisions = json.loads(m["decisions"])
     questions = json.loads(m["open_questions"])
     topics = json.loads(m["topics"])
@@ -186,283 +350,356 @@ def page_meeting(mid):
     talk_html = ""
     if total_talk > 10:
         bars = "".join(
-            f"<div class='row' style='margin:4px 0'><span class='spk' style='min-width:110px'>{esc(spk)}</span>"
-            f"<div class='bar'><div style='width:{int(100 * secs / total_talk)}%'></div></div>"
-            f"<span class='muted' style='font-size:13px'>{int(100 * secs / total_talk)}%</span></div>"
+            f"<div class='talk'>{avatar(spk)}<span style='min-width:100px'>{esc(spk)}</span>"
+            f"<div class='bar'><i style='width:{int(100 * secs / total_talk)}%'></i></div>"
+            f"<span class='muted'>{int(100 * secs / total_talk)}%</span></div>"
             for spk, secs in sorted(talk.items(), key=lambda kv: -kv[1]))
-        talk_html = f"<div class='card'><h3 style='margin-top:0'>Talk time</h3>{bars}</div>"
-
-    act_html = "<ul class='acts'>" + "".join(
-        f"<li><input type='checkbox' data-act='{a['id']}' {'checked' if a['done'] else ''}> "
-        f"<span class=\"{'done' if a['done'] else ''}\">{esc(a['task'])}"
-        + (f" — <b>{esc(a['owner'])}</b>" if a["owner"] else "")
-        + (f" <span class='badge'>due {esc(a['due'])}</span>" if a["due"] else "")
-        + "</span></li>" for a in acts) + "</ul>"
-    if not acts:
-        act_html = "<p class='muted'>No action items were found.</p>"
+        talk_html = f"<div class='pane'><h3>Talk time</h3>{bars}</div>"
 
     def tline_html(l):
         spk = esc(l["speaker"])
-        chip = f"<span class='spk' data-speaker=\"{spk}\" title='Click to rename'>{spk}</span> " if spk else ""
+        chip = (f"<button class='spk' data-speaker=\"{spk}\" title='Click to rename'>{avatar(l['speaker'])}</button>"
+                if spk else "")
         text = esc(l["text"])
         for topic in topic_list:
             text = re.sub(rf"\b({re.escape(topic.strip())})\b", r"<mark>\1</mark>", text, flags=re.I)
-        clip_btn = "<button class='clipbtn' title='Clip from here'>&#9986;</button> " if can_play else ""
-        return (f"<div class='tline' data-start='{l['start']:.2f}'>"
-                f"<span class='ts'>{esc(tr.format_ts(l['start']))}</span> {chip}{clip_btn}"
-                f"<span class='txt' data-raw=\"{esc(l['text'])}\">{text}</span></div>")
+        tools = ("<span class='tools'><button class='clipbtn' title='Clip from here'>✂</button>"
+                 "<button class='copybtn' title='Copy line'>¶</button></span>") if can_play else ""
+        return (f"<div class='trow' data-start='{l['start']:.2f}'>"
+                f"<span class='ts'>{esc(transcribe.format_ts(l['start']))}</span> {chip}"
+                f"<span class='txt' data-raw=\"{esc(l['text'])}\">{text}</span>{tools}</div>")
     transcript_html = "".join(tline_html(l) for l in lines)
     if not transcript_html and m["transcript_text"]:
         transcript_html = f"<pre class='transcript'>{esc(m['transcript_text'])}</pre>"
 
-    facts = f"{esc(m['created'][:16])}"
+    facts = [esc(m["created"][:16])]
     if m["duration"]:
-        facts += f" · {int(m['duration']//60)} min {int(m['duration']%60)} s"
+        facts.append(f"{int(m['duration']//60)} min")
     if m["language"]:
-        facts += f" · {esc(m['language'])}"
+        facts.append(esc(m["language"]))
     if m["speakers"]:
-        facts += f" · {m['speakers']} speakers"
-    topics_html = " ".join(f"<span class='badge'>{esc(t)}</span>" for t in topics)
-
+        facts.append(f"{m['speakers']} speakers")
+    topics_html = " ".join(f"<span class='chip'>{esc(t)}</span>" for t in topics)
     clips = WATCHER.clips_for(mid)
     clips_html = ""
     if clips:
-        clips_html = ("<div class='card'><h3 style='margin-top:0'>Clips</h3>" + "".join(
+        clips_html = ("<div class='pane'><h3>Clips</h3>" + "".join(
             f"<audio controls preload='none' src='/clip/{esc(m['folder'])}/{esc(c)}' style='width:100%;margin:4px 0'></audio> "
             f"<small class='muted'>{esc(c)}</small><br>" for c in clips) + "</div>")
 
-    left = f"""
-<div class="card"><h3 style="margin-top:0">Summary</h3><p>{esc(m['summary']) or '<span class=muted>Not ready yet.</span>'}</p>
-{('<h3>Decisions</h3><ul>' + ''.join(f'<li>{esc(d)}</li>' for d in decisions) + '</ul>') if decisions else ''}
-{('<h3>Open questions</h3><ul>' + ''.join(f'<li>{esc(d)}</li>' for d in questions) + '</ul>') if questions else ''}</div>
-<div class="card"><h3 style="margin-top:0">Action items</h3>{act_html}</div>
+    if m["status"] in ("working", "queued", "error"):
+        timeline = "".join(
+            f"<div class='evline'><span class='dot { 'ok' if m['status']=='done' else ''}'></span>"
+            f"<span>{esc(e['created'][11:16])}</span><span>{esc(e['text'])}</span></div>" for e in events)
+        left = (f"<div class='pane'><h3>Processing — {esc(m['detail'] or m['status'])}</h3>"
+                + ("<div class='sk' style='width:90%'></div><div class='sk' style='width:70%'></div>"
+                   "<div class='sk' style='width:80%'></div>" if m["status"] == "working" else "")
+                + (f"<div class='notice'>{esc(m['error'])}</div>" if m["error"] else "")
+                + f"<div class='evs'>{timeline}</div></div>")
+    else:
+        act_html = "<div class='acts'>" + "".join(
+            f"<div class='act'><span class='cbx {'on' if a['done'] else ''}' data-act='{a['id']}'>{'✓' if a['done'] else ''}</span>"
+            f"<span class=\"{'strike' if a['done'] else ''}\">{esc(a['task'])}"
+            + (f" {avatar(a['owner'])}" if a["owner"] else "")
+            + (f" <span class='chip'>due {esc(a['due'])}</span>" if a["due"] else "")
+            + f"</span></div>" for a in acts) + "</div>"
+        if not acts:
+            act_html = "<p class='muted'>No action items were found.</p>"
+        left = f"""
+<div class="pane"><h3>Summary</h3><p style="font-size:14.5px">{esc(m['summary']) or "<span class=muted>Not ready yet.</span>"}</p>
+{('<h3>Decisions</h3><ul class=plain>' + ''.join(f'<li>{esc(d)}</li>' for d in decisions) + '</ul>') if decisions else ''}
+{('<h3>Open questions</h3><ul class=plain>' + ''.join(f'<li>{esc(d)}</li>' for d in questions) + '</ul>') if questions else ''}</div>
+<div class="pane"><h3>Action items</h3>{act_html}</div>
 {talk_html}
-{clips_html}
-<div class="card"><h3 style="margin-top:0">What happened</h3><small>{'<br>'.join(esc(e['created'][11:16]) + ' ' + esc(e['text']) for e in events) or '—'}</small></div>"""
+{clips_html}"""
 
-    player = (f"<audio id='player' controls preload='metadata' src='/recording/{mid}'></audio>"
-              if can_play else
-              "<p class='muted'>The recording is not archived yet, so playback is off.</p>")
-    search_html = (f"<div class='row'><input id='tq' type='search' placeholder='Search this transcript…'>"
-                   f"<span id='tcount' class='muted' style='white-space:nowrap'></span></div>"
-                   if lines else "")
-    right = f"""
-<div class="mright" data-meeting="{mid}">
-{player}
-{search_html}
-<div id="tlines">{transcript_html or "<p class='muted'>Transcript not ready yet.</p>"}</div>
-</div>"""
+    player = ""
+    if can_play:
+        peaks_file = os.path.join(ROOT, "media", "peaks", f"{mid}.json")
+        peaks = []
+        if os.path.isfile(peaks_file):
+            try:
+                peaks = json.load(open(peaks_file))
+            except Exception:
+                peaks = []
+        if not peaks:
+            try:
+                peaks = transcribe.make_peaks(WATCHER.recording_path(mid))
+                os.makedirs(os.path.dirname(peaks_file), exist_ok=True)
+                with open(peaks_file, "w") as f:
+                    json.dump(peaks, f)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("peaks (lazy) failed: %s", exc)
+                peaks = [0.5] * 160
+        wave = "".join(f"<i style='height:{max(8, int(p * 100))}%'></i>" for p in peaks)
+        player = (f"<div class='player' data-mid='{mid}'>"
+                  f"<button class='pbtn' id='pp'>▶</button>"
+                  f"<button class='pbtn sec' data-skip='-15'>↺</button>"
+                  f"<span class='tl' id='cur'>0:00</span>"
+                  f"<div class='wave' id='wave'>{wave}</div>"
+                  f"<span class='tl' id='dur'>—</span>"
+                  f"<button class='pbtn sec' data-skip='15'>↗</button>"
+                  f"<button class='speed' id='spd'>1×</button></div>"
+                  f"<audio id='player' src='/recording/{mid}' preload='metadata'></audio>")
+    hint = ("<span class='chip'>Click ✂ on two lines to cut a clip</span>"
+            if can_play and lines and m["status"] == "done" else "")
+    right = (f"<div class='tr' data-meeting='{mid}'>{transcript_html or '<p class=muted>Transcript not ready yet.</p>'}</div>")
 
     body = f"""
 <div class="row" style="justify-content:space-between">
-<h2 style="margin:4px 0">{esc(m["title"]) or esc(m["source_name"])}
-<button class="clipbtn" id="titlebtn" title="Rename this meeting">&#9998;</button></h2>
+<h1>{esc(m["title"]) or esc(m["source_name"])} <button class="ghost" id="titlebtn" title="Rename this meeting">✎</button></h1>
 <div class="row">
 <form method="post" action="/meeting/{mid}/rerun"><button>Rerun</button></form>
-<form method="post" action="/meeting/{mid}/delete" onsubmit="return confirm('Delete this meeting?')"><button>Delete</button></form>
+<form method="post" action="/meeting/{mid}/delete" onsubmit="return confirm('Delete this meeting?')"><button class="danger">Delete</button></form>
 </div></div>
-<p class="muted">{facts} · {status_chip(m)} {topics_html}
-{('<span class="badge" style="color:#8f2020">' + esc(m['error']) + '</span>') if m['error'] else ''}
-{('<span class="badge">Click &#9986; on two lines to cut a clip</span>') if can_play and lines else ''}</p>
+<p class="sub"><span>{' · '.join(facts)}</span> {status_chip(m)} {topics_html} {hint}</p>
+{player}
 <div class="mgrid">{left}{right}</div>"""
-    return layout(body, nav="home")
-
-
-def page_tasks():
-    actions = store.open_actions()
-    owners, done_rows = {}, []
-    for a in actions:
-        (done_rows if a["done"] else owners.setdefault(a["owner"] or "(no owner)", [])).append(a)
-    secs = []
-    for owner in sorted(owners, key=lambda o: (o == "(no owner)", o.lower())):
-        items = sorted(owners[owner], key=lambda a: (not a["overdue"], a["due"] or "9999-99-99"))
-        lis = "".join(
-            f"<li class=\"{'overdue' if a['overdue'] else ''}\">"
-            f"<input type='checkbox' data-act='{a['id']}'> <span>{esc(a['task'])}"
-            + (f" <span class='badge'>due {esc(a['due'])}</span>" if a["due"] else "")
-            + f" — <a href=\"/meeting/{a['meeting_id']}\">{esc(a['title']) or esc(a['source_name'])}</a></span></li>"
-            for a in items)
-        secs.append(f"<div class='card'><h3 style='margin-top:0'>"
-                    f"<span class='owner' data-owner=\"{esc(owner)}\" title='Click to rename'>{esc(owner)}</span> "
-                    f"<span class='badge'>{len(items)} open</span></h3><ul class='acts'>{lis}</ul></div>")
-    if not secs:
-        secs.append("<div class='card'><span class='muted'>Nothing open. Drop a recording in the Inbox to find some.</span></div>")
-    done_html = ("<div class='card'><h3 style='margin-top:0'>Done recently</h3><ul class='acts'>"
-                 + "".join(
-                     f"<li><input type='checkbox' data-act='{a['id']}' checked> <span class='done'>{esc(a['task'])}</span>"
-                     f" — <a href=\"/meeting/{a['meeting_id']}\">{esc(a['title']) or esc(a['source_name'])}</a></li>"
-                     for a in done_rows[-50:]) + "</ul></div>" if done_rows else "")
-    body = (f"<div class='row' style='justify-content:space-between'><h2 style='margin:4px 0'>Tasks</h2>"
-            f"<form method='post' action='/digest'><button>Write this week's digest</button></form></div>"
-            f"<p class='muted'>Every open action item across all meetings, grouped by owner. "
-            f"Click a name to rename the person everywhere.</p>"
-            + "".join(secs) + done_html)
-    return layout(body, nav="tasks")
-
-
-def page_ask(qs):
-    q = (qs.get("q", [""])[0] or "").strip()
-    body = f"""
-<div class="card"><h3 style="margin-top:0">Ask Huddle</h3>
-<form action="/ask" method="get"><input type="search" name="q" placeholder="What did we decide about the demo deadline?" value="{esc(q)}"></form>
-<p class="muted" style="margin:8px 0 0">Answers come only from your transcripts, with citations. Everything stays on this computer.</p></div>"""
-    if q:
-        if not summarize.ollama_ok(WATCHER.llm_model):
-            body += f"<div class='notice'>Ollama is not answering, so Huddle cannot answer right now.</div>"
-            return layout(body, nav="ask")
-        like = f"%{q}%"
-        rows = store.all_rows(
-            "select m.id, m.title, l.start, l.text from transcript_lines l"
-            " join meetings m on m.id = l.meeting_id"
-            " where l.text like ? and m.status='done' order by m.id desc limit 60", (like,))
-        excerpts, seen = [], set()
-        import transcribe as tr
-        for r in rows:
-            title = r["title"] or "Meeting"
-            if r["id"] not in seen:
-                seen.add(r["id"])
-                excerpts.append({"mid": r["id"], "title": title, "lines": []})
-            if len(excerpts[-1]["lines"]) < 12:
-                excerpts[-1]["lines"].append(f"[{tr.format_ts(r['start'])}] {r['text']}")
-        if not excerpts:
-            body += "<div class='card'><span class='muted'>No transcript mentions that. Try another wording, or check the Search page.</span></div>"
-        else:
-            blocks = [f"=== {e['title']} ===\n" + "\n".join(e["lines"]) for e in excerpts]
-            try:
-                ans = summarize.answer(q, blocks, WATCHER.llm_model)
-            except Exception as exc:  # noqa: BLE001
-                ans = f"The model call failed: {esc(exc)}"
-            sources = " · ".join(
-                f"<a href='/meeting/{e['mid']}'>{esc(e['title'])}</a>" for e in excerpts)
-            body += (f"<div class='card'><h3 style='margin-top:0'>Answer</h3><p style='white-space:pre-wrap'>{esc(ans)}</p>"
-                     f"<p class='muted'>Sources: {sources}</p></div>")
-    return layout(body, nav="ask")
-
-
-def page_search(qs):
-    q = (qs.get("q", [""])[0] or "").strip()
-    kind = (qs.get("kind", ["all"])[0] or "all")
-    kinds = [("all", "Everything"), ("transcripts", "Transcripts"), ("decisions", "Decisions"),
-             ("questions", "Questions"), ("actions", "Action items")]
-    chips = " ".join(
-        f"<a class='badge' style=\"{'font-weight:700' if k == kind else ''}\" href=\"/search?q={esc(q)}&kind={k}\">{label}</a>"
-        for k, label in kinds)
-    body = f"""
-<div class="card"><div class="row"><form action="/search" method="get" style="flex:1">
-<input type="search" name="q" placeholder="Search everything — transcripts, decisions, questions, action items…" value="{esc(q)}">
-<input type="hidden" name="kind" value="{esc(kind)}"></form></div>
-<p class="muted" style="margin:10px 0 0">{chips}</p></div>"""
-    if q:
-        hits = store.search(q, kind)
-        if hits:
-            body += "".join(
-                f"<div class='card'><a href='/meeting/{h['id']}'><b>{esc(h['title']) or 'Meeting'}</b></a> "
-                f"<span class='badge'>{h['kind']}</span> <small class='muted'>{esc(h['created'][:16])}</small>"
-                f"<p style='margin:6px 0 0'>…{esc(h['snippet'])}…</p></div>" for h in hits)
-        else:
-            body += "<div class='card'><span class='muted'>Nothing found.</span></div>"
-    return layout(body, nav="search")
+    return page_shell(body, nav="home")
 
 
 def page_settings():
     watch_ok = os.path.isdir(WATCHER.watch_dir)
-    out_ok = os.path.isdir(os.path.join(WATCHER.out_dir, "Meetings"))
     disk = shutil.disk_usage(os.path.expanduser("~"))
     models_mb = 0
     for d in ("models", "media"):
         p = os.path.join(ROOT, d)
         if os.path.isdir(p):
             models_mb = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(p) for f in fs) // (1024 * 1024)
-    lines = [
-        f"Watch folder: <b>{esc(WATCHER.watch_dir)}</b> — {'exists' if watch_ok else '<b>missing</b>'}",
-        f"Output folder: <b>{esc(WATCHER.out_dir)}</b> — {'Meetings folder exists' if out_ok else 'not created yet'}",
-        f"Whisper model: <b>{esc(WATCHER.whisper_model)}</b> (faster-whisper, downloads on first use)",
-        f"Summary model: <b>{esc(WATCHER.llm_model)}</b> via Ollama — {'reachable' if summarize.ollama_ok(WATCHER.llm_model) else '<b>not reachable</b>'}",
-        f"Speaker labels: <b>{'on — HF_TOKEN is set' if os.environ.get('HF_TOKEN') else 'off — set HF_TOKEN in .env to enable pyannote'}</b>",
-        f"Disk: <b>{disk.free // (1024 ** 3)} GB free</b> · models and media: {models_mb} MB",
+    health = [
+        ("Watch folder", f"{esc(WATCHER.watch_dir)} — {'exists' if watch_ok else '<b>missing</b>'}"),
+        ("Output folder", esc(WATCHER.out_dir)),
+        ("Whisper model", f"{esc(WATCHER.whisper_model)} (faster-whisper)"),
+        ("Summary model", f"{esc(WATCHER.llm_model)} via Ollama — "
+         f"{'reachable' if summarize.ollama_ok(WATCHER.llm_model) else '<b>not reachable</b>'}"),
+        ("Speaker labels", "on — HF_TOKEN is set" if os.environ.get("HF_TOKEN")
+         else "off — set HF_TOKEN in .env"),
+        ("Disk", f"{disk.free // (1024 ** 3)} GB free · models and media: {models_mb} MB"),
     ]
+    health_html = "".join(f"<div class='def'><span>{k}</span><span>{v}</span></div>" for k, v in health)
     errs = store.all_rows("select * from meetings where status='error' order by id desc")
     err_html = "".join(
-        f"<tr><td><a href='/meeting/{e['id']}'>{esc(e['title']) or esc(e['source_name'])}</a><br><small class='muted'>{esc(e['error'])}</small></td>"
-        f"<td><form method='post' action='/meeting/{e['id']}/retry'><button>Retry</button></form></td></tr>" for e in errs)
+        f"<div class='act'><span class='chip bad'>error</span><span>"
+        f"<a href='/meeting/{e['id']}'>{esc(e['title']) or esc(e['source_name'])}</a> — "
+        f"<small class='muted'>{esc(e['error'])}</small> "
+        f"<form style='display:inline' method='post' action='/meeting/{e['id']}/retry'><button class='mini'>Retry</button></form></span></div>"
+        for e in errs) or "<p class='muted'>None.</p>"
     events = store.all_rows(
         "select e.created, e.text, m.source_name from events e join meetings m on m.id=e.meeting_id"
         " order by e.id desc limit 20")
+    ev_html = "".join(f"<div class='evline'><span>{esc(e['created'][:16])}</span>"
+                      f"<span class='muted'>{esc(e['source_name'])}</span><span>{esc(e['text'])}</span></div>"
+                      for e in events) or "<p class='muted'>—</p>"
     style = store.get_setting("style", "general")
-    style_opts = "".join(
-        f"<option value='{k}' {'selected' if k == style else ''}>{v}</option>"
-        for k, v in summarize.STYLES.items())
+    style_opts = "".join(f"<option value='{k}' {'selected' if k == style else ''}>{v}</option>"
+                         for k, v in summarize.STYLES.items())
     body = f"""
-<div class="card"><h3 style="margin-top:0">Meeting templates</h3>
+<h1>Settings</h1>
+<div class="card"><h3>Meeting template</h3>
 <form method="post" action="/settings/style"><div class="row">
-<select name="style" style="padding:8px;border:1px solid var(--line);border-radius:9px">{style_opts}</select>
-<button class="go">Save</button></div></form>
-<p class="muted" style="margin:8px 0 0">Shapes the summary and the markdown layout for new meetings. Rerun a meeting to re-summarize it with the new style.</p></div>
+<select name="style">{style_opts}</select><button class="go">Save</button></div></form>
+<p class="sub" style="margin:8px 0 0">Shapes the summary for new meetings. Rerun a meeting to re-summarize it.</p></div>
 
-<div class="card"><h3 style="margin-top:0">Topic trackers</h3>
-<form method="post" action="/settings/topics"><input type="text" name="topics" value="{esc(store.get_setting('topics', ''))}" placeholder="pricing, hiring, demo, Visa">
-<button class="go">Save</button></form>
-<p class="muted" style="margin:8px 0 0">Comma-separated. Every transcript highlights these words, the home page counts them across the week.</p></div>
+<div class="card"><h3>Topic trackers</h3>
+<form method="post" action="/settings/topics"><div class="row"><input type="text" name="topics" class="wide"
+ value="{esc(store.get_setting('topics', ''))}" placeholder="pricing, hiring, demo"><button class="go">Save</button></div></form>
+<p class="sub" style="margin:8px 0 0">Comma-separated. Transcripts highlight these words; the home page counts them weekly.</p></div>
 
-<div class="card"><h3 style="margin-top:0">Custom vocabulary</h3>
-<form method="post" action="/settings/vocab"><input type="text" name="vocab" value="{esc(store.get_setting('vocabulary', ''))}" placeholder="Huddle, Prateek, SocReel, pCloud">
-<button class="go">Save</button></form>
-<p class="muted" style="margin:8px 0 0">Names and jargon whispered to the model so it spells them right. Applies to new transcriptions.</p></div>
+<div class="card"><h3>Custom vocabulary</h3>
+<form method="post" action="/settings/vocab"><div class="row"><input type="text" name="vocab" class="wide"
+ value="{esc(store.get_setting('vocabulary', ''))}" placeholder="Huddle, Prateek, pCloud"><button class="go">Save</button></div></form>
+<p class="sub" style="margin:8px 0 0">Names and jargon whispered to the model so it spells them right. Applies to new transcriptions.</p></div>
 
-<div class="card">{ '<br>'.join(lines) }</div>
-<h2>Recent activity</h2><div class="card"><small>{'<br>'.join(esc(e['created'][:16]) + ' — ' + esc(e['source_name']) + ' — ' + esc(e['text']) for e in events) or '—'}</small></div>
-<h2>Failed meetings</h2><table>{err_html if errs else '<tr><td class=muted>None.</td></tr>'}</table>"""
-    return layout(body, nav="settings")
+<div class="card"><h3>System</h3>{health_html}</div>
+<div class="card"><h3>Recent activity</h3>{ev_html}</div>
+<div class="card"><h3>Failed meetings</h3>{err_html}</div>"""
+    return page_shell(body, nav="settings")
 
+
+# ---- client JS --------------------------------------------------------------
 
 JS_APP = r"""
 (function () {
-  var mid = null;
-  var host = document.querySelector('[data-meeting]');
-  if (host) mid = host.getAttribute('data-meeting');
+  function host(attr) { return document.querySelector('[' + attr + ']'); }
+  var mid = null, mh = host('data-meeting');
+  if (mh) mid = mh.getAttribute('data-meeting');
 
-  // ---- action item checkboxes ----
-  document.querySelectorAll('input[data-act]').forEach(function (box) {
-    box.addEventListener('change', function () {
-      fetch('/action/' + box.getAttribute('data-act') + '/toggle', { method: 'POST' })
-        .then(function () { location.reload(); });
-    });
+  // ---- theme ----
+  var tbtn = document.getElementById('themebtn');
+  var saved = localStorage.getItem('huddle-theme');
+  if (saved === 'dark' || (!saved && matchMedia('(prefers-color-scheme: dark)').matches))
+    document.documentElement.classList.add('dark');
+  if (tbtn) tbtn.addEventListener('click', function () {
+    var dark = document.documentElement.classList.toggle('dark');
+    localStorage.setItem('huddle-theme', dark ? 'dark' : 'light');
   });
 
-  // ---- transcript player ----
-  var player = document.getElementById('player');
-  var lines = Array.prototype.slice.call(document.querySelectorAll('.tline'));
-
-  function setCurrent(line) {
-    lines.forEach(function (l) { l.classList.remove('now'); });
-    if (line) {
-      line.classList.add('now');
-      line.scrollIntoView({ block: 'nearest' });
+  // ---- toasts ----
+  var toastEl = null;
+  function toast(msg) {
+    if (!toastEl) {
+      toastEl = document.createElement('div');
+      toastEl.className = 'toast';
+      document.body.appendChild(toastEl);
     }
+    toastEl.textContent = msg;
+    toastEl.classList.add('on');
+    clearTimeout(toastEl._t);
+    toastEl._t = setTimeout(function () { toastEl.classList.remove('on'); }, 4000);
   }
 
+  // ---- command palette ----
+  var pal = document.getElementById('pal'), palq = document.getElementById('palq'),
+      palr = document.getElementById('palr');
+  function openPal() { pal.hidden = false; palq.value = ''; renderPal(''); palq.focus(); }
+  function closePal() { pal.hidden = true; }
+  function renderPal(q) {
+    fetch('/palette?q=' + encodeURIComponent(q)).then(function (r) { return r.json(); })
+      .then(function (d) {
+        var html = '';
+        html += '<div class="palgroup">Jump to</div>' +
+          [['/', '◷ Home'], ['/tasks', '✓ Tasks'], ['/ask', '✦ Ask Huddle'],
+           ['/search', '⌕ Search'], ['/settings', '⚙ Settings']]
+            .map(function (p) { return '<div class="palrow" data-href="' + p[0] + '">' + p[1] + '</div>'; }).join('');
+        if (d.meetings.length)
+          html += '<div class="palgroup">Meetings</div>' + d.meetings.map(function (m) {
+            return '<div class="palrow" data-href="/meeting/' + m.id + '">▦ ' + esc(m.title || m.source_name) + '</div>';
+          }).join('');
+        if (d.tasks.length)
+          html += '<div class="palgroup">Action items</div>' + d.tasks.map(function (t) {
+            return '<div class="palrow" data-href="/meeting/' + t.meeting_id + '">✓ ' + esc(t.task) + '</div>';
+          }).join('');
+        palr.innerHTML = html;
+        var first = palr.querySelector('.palrow');
+        if (first) first.classList.add('sel');
+      });
+  }
+  document.addEventListener('keydown', function (e) {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPal(); }
+    if (e.key === 'Escape') closePal();
+  });
+  if (pal) {
+    pal.addEventListener('click', function (e) { if (e.target === pal) closePal(); });
+    palq.addEventListener('input', function () { renderPal(palq.value); });
+    palq.addEventListener('keydown', function (e) {
+      var rows = Array.prototype.slice.call(palr.querySelectorAll('.palrow'));
+      var i = rows.findIndex(function (r) { return r.classList.contains('sel'); });
+      if (e.key === 'ArrowDown' && rows.length) { e.preventDefault(); if (i >= 0) rows[i].classList.remove('sel'); rows[(i + 1) % rows.length].classList.add('sel'); }
+      if (e.key === 'ArrowUp' && rows.length) { e.preventDefault(); if (i >= 0) rows[i].classList.remove('sel'); rows[(i - 1 + rows.length) % rows.length].classList.add('sel'); }
+      if (e.key === 'Enter') {
+        var sel = palr.querySelector('.palrow.sel');
+        if (sel) location.href = sel.getAttribute('data-href');
+      }
+    });
+    palr.addEventListener('click', function (e) {
+      var row = e.target.closest('.palrow');
+      if (row) location.href = row.getAttribute('data-href');
+    });
+  }
+
+  // ---- waveform player ----
+  var player = document.getElementById('player');
+  var wave = document.getElementById('wave');
+  var bars = wave ? Array.prototype.slice.call(wave.children) : [];
+  function fmt(s) {
+    s = Math.max(0, Math.floor(s || 0));
+    return (s >= 3600 ? Math.floor(s / 3600) + ':' : '') +
+      String(Math.floor(s / 60) % 60).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+  }
+  if (player && wave) {
+    var pp = document.getElementById('pp'), cur = document.getElementById('cur'),
+        dur = document.getElementById('dur'), spd = document.getElementById('spd');
+    player.addEventListener('loadedmetadata', function () { dur.textContent = fmt(player.duration); });
+    function paint() {
+      var f = player.duration ? player.currentTime / player.duration : 0;
+      bars.forEach(function (b, i) { b.classList.toggle('on', i / bars.length <= f); });
+      cur.textContent = fmt(player.currentTime);
+      if (follow && karaoke(f * (player.duration || 0))) { /* current line highlight */ }
+    }
+    player.addEventListener('timeupdate', paint);
+    player.addEventListener('play', function () { pp.textContent = '❚❚'; });
+    player.addEventListener('pause', function () { pp.textContent = '▶'; });
+    pp.addEventListener('click', function () { player.paused ? player.play() : player.pause(); });
+    document.querySelectorAll('[data-skip]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        player.currentTime = Math.max(0, Math.min(player.duration || 0, player.currentTime + parseFloat(b.getAttribute('data-skip'))));
+      });
+    });
+    spd.addEventListener('click', function () {
+      var rates = [1, 1.25, 1.5, 2];
+      var next = rates[(rates.indexOf(player.playbackRate) + 1) % rates.length];
+      player.playbackRate = next; spd.textContent = next + '×';
+    });
+    var seeking = false;
+    function seekAt(ev) {
+      var r = wave.getBoundingClientRect();
+      player.currentTime = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * (player.duration || 0);
+      paint();
+    }
+    wave.addEventListener('mousedown', function (e) { seeking = true; seekAt(e); });
+    document.addEventListener('mousemove', function (e) { if (seeking) seekAt(e); });
+    document.addEventListener('mouseup', function () { seeking = false; });
+    var ppSpace = document.addEventListener('keydown', function (e) {
+      if (e.key === ' ' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) {
+        e.preventDefault(); player.paused ? player.play() : player.pause();
+      }
+    });
+  }
+
+  // ---- transcript: karaoke follow, seek, copy, clip, rename ----
+  var lines = Array.prototype.slice.call(document.querySelectorAll('.trow'));
+  var follow = true;
+  function karaoke(t) {
+    var best = null;
+    for (var i = 0; i < lines.length; i++) {
+      if (parseFloat(lines[i].getAttribute('data-start')) <= t + 0.35) best = lines[i]; else break;
+    }
+    if (best && !best.classList.contains('now')) {
+      lines.forEach(function (l) { l.classList.remove('now'); });
+      best.classList.add('now');
+      best.scrollIntoView({ block: 'nearest' });
+    }
+    return !!best;
+  }
   lines.forEach(function (line) {
     line.addEventListener('click', function (e) {
-      if (e.target.classList.contains('spk')) return;
+      if (e.target.closest('.spk') || e.target.closest('.tools')) return;
       var t = parseFloat(line.getAttribute('data-start'));
-      if (player && isFinite(t)) { player.currentTime = t; player.play(); }
-      setCurrent(line);
+      if (player && isFinite(t)) { player.currentTime = t; player.play(); follow = true; }
+      lines.forEach(function (l) { l.classList.remove('now'); });
+      line.classList.add('now');
     });
   });
-
-  if (player && lines.length) {
-    var cur = null;
-    player.addEventListener('timeupdate', function () {
-      var t = player.currentTime, best = null;
-      for (var i = 0; i < lines.length; i++) {
-        if (parseFloat(lines[i].getAttribute('data-start')) <= t + 0.35) best = lines[i];
-        else break;
-      }
-      if (best !== cur) { cur = best; setCurrent(best); }
+  document.querySelectorAll('.copybtn').forEach(function (b) {
+    b.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var row = b.closest('.trow');
+      var text = row.querySelector('.txt').getAttribute('data-raw');
+      navigator.clipboard.writeText('[' + row.querySelector('.ts').textContent + '] ' + text)
+        .then(function () { toast('Line copied'); });
     });
-  }
-
-  // ---- rename speakers ----
+  });
+  var pickStart = null;
+  document.querySelectorAll('.clipbtn').forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var line = btn.closest('.trow');
+      var t = parseFloat(line.getAttribute('data-start'));
+      if (pickStart === null) {
+        pickStart = t; line.classList.add('pickstart');
+        toast('Clip start set — pick the end line');
+        return;
+      }
+      var s = Math.min(pickStart, t), en = Math.max(pickStart, t);
+      document.querySelectorAll('.trow.pickstart').forEach(function (x) { x.classList.remove('pickstart'); });
+      pickStart = null;
+      fetch('/meeting/' + mid + '/clip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'start=' + s + '&end=' + en
+      }).then(function () { toast('Clip created'); setTimeout(function () { location.reload(); }, 600); });
+    });
+  });
   document.querySelectorAll('.spk[data-speaker]').forEach(function (chip) {
     chip.addEventListener('click', function () {
       var name = prompt('Name this speaker:', chip.getAttribute('data-speaker'));
@@ -475,12 +712,10 @@ JS_APP = r"""
       }).then(function () { location.reload(); });
     });
   });
-
-  // ---- rename the meeting ----
   var tb = document.getElementById('titlebtn');
   if (tb) tb.addEventListener('click', function () {
-    var h2 = document.querySelector('h2');
-    var name = prompt('Meeting title:', h2.textContent.replace('✎', '').trim());
+    var h1 = document.querySelector('h1');
+    var name = prompt('Meeting title:', h1.textContent.replace('✎', '').trim());
     if (!name) return;
     fetch('/meeting/' + mid + '/title', {
       method: 'POST',
@@ -489,27 +724,16 @@ JS_APP = r"""
     }).then(function () { location.reload(); });
   });
 
-  // ---- cut a clip: scissors on one line sets the start, on a second line sets the end ----
-  var pickStart = null;
-  document.querySelectorAll('.clipbtn').forEach(function (btn) {
-    btn.addEventListener('click', function (e) {
-      e.stopPropagation();
-      var line = btn.closest('.tline');
-      if (!line) return; // the title's pencil button
-      var t = parseFloat(line.getAttribute('data-start'));
-      if (pickStart === null) {
-        pickStart = t;
-        line.classList.add('pickstart');
-        return;
-      }
-      var s = Math.min(pickStart, t), en = Math.max(pickStart, t);
-      document.querySelectorAll('.tline.pickstart').forEach(function (x) { x.classList.remove('pickstart'); });
-      pickStart = null;
-      fetch('/meeting/' + mid + '/clip', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: 'start=' + s + '&end=' + en
-      }).then(function () { location.reload(); });
+  // ---- action checkboxes (optimistic) ----
+  document.querySelectorAll('.cbx[data-act]').forEach(function (box) {
+    box.addEventListener('click', function () {
+      var on = box.classList.toggle('on');
+      box.textContent = on ? '✓' : '';
+      var text = box.nextElementSibling;
+      if (text) text.classList.toggle('strike', on);
+      fetch('/action/' + box.getAttribute('data-act') + '/toggle', { method: 'POST' })
+        .then(function () { toast(on ? 'Marked done' : 'Reopened'); })
+        .catch(function () { location.reload(); });
     });
   });
 
@@ -564,6 +788,157 @@ def page_appjs():
     return JS_APP, "text/javascript; charset=utf-8"
 
 
+# ---- template ---------------------------------------------------------------
+
+PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Huddle</title><style>
+:root{{--bg:#f6f5f1;--surface:#fff;--surface2:#fbfaf7;--ink:#161d1a;--muted:#5d6a63;--line:#e7e4da;
+--accent:#1e7a58;--accent-soft:#e3f1ea;--ok:#1a7f3c;--warn:#b45309;--bad:#b3261e;--mark:#ffe9a8;
+--sp0:#0e7c86;--sp1:#b06d1c;--sp2:#7c5cbf;--sp3:#c24d7c;--sp4:#2a7fbf;--sp5:#5c8f1f;--sp6:#bf5c2a;--sp7:#1f8f8f}}
+html.dark{{--bg:#0e1310;--surface:#161d19;--surface2:#1c2420;--ink:#e9ece9;--muted:#96a29b;--line:#262f2a;
+--accent:#3fbf8a;--accent-soft:rgba(63,191,138,.14);--ok:#4ade80;--warn:#fbbf24;--bad:#f87171;--mark:rgba(255,233,168,.25)}}
+*{{box-sizing:border-box}} body{{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;transition:background .18s,color .18s}}
+.shell{{display:grid;grid-template-columns:232px 1fr;min-height:100vh}}
+.rail{{background:var(--surface);border-right:1px solid var(--line);padding:18px 12px;display:flex;flex-direction:column;gap:4px;position:sticky;top:0;height:100vh}}
+.logo{{display:flex;align-items:center;gap:9px;font-weight:750;font-size:17px;padding:4px 10px 18px}}
+.logo .dot{{width:26px;height:26px;border-radius:9px;background:linear-gradient(135deg,var(--accent),#5fc99d);display:grid;place-items:center;color:#fff;font-size:13px;font-weight:800}}
+.rail nav a{{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:10px;color:var(--muted);text-decoration:none;font-weight:550;font-size:14px}}
+.rail nav a:hover{{background:var(--surface2);color:var(--ink)}}
+.rail nav a.on{{background:var(--accent-soft);color:var(--accent)}}
+.cnt{{margin-left:auto;background:var(--line);border-radius:99px;font-size:11px;padding:1px 7px;color:var(--ink)}}
+.rail nav a.on .cnt{{background:var(--accent);color:#fff}}
+.drop{{margin-top:auto;border:1.5px dashed var(--line);border-radius:14px;padding:14px;font-size:13px;color:var(--muted);text-align:center}}
+.top{{display:flex;gap:12px;align-items:center;padding:12px 26px;border-bottom:1px solid var(--line);position:sticky;top:0;background:color-mix(in srgb,var(--bg) 85%,transparent);backdrop-filter:blur(8px);z-index:5}}
+.pill{{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:7px 12px;color:var(--muted);font-size:13.5px;flex:1;max-width:420px;cursor:pointer}}
+.kbd{{border:1px solid var(--line);border-radius:5px;padding:0 5px;font-size:11px;background:var(--surface2)}}
+#themebtn{{margin-left:auto;border:1px solid var(--line);background:var(--surface);border-radius:9px;padding:6px 11px;cursor:pointer;color:var(--ink)}}
+.brand{{display:none;font-weight:750}}
+main{{padding:22px 26px 80px;max-width:1080px;margin:0 auto;width:100%}}
+h1{{font-size:22px;margin:2px 0;letter-spacing:-.01em}}
+.sub{{color:var(--muted);font-size:13.5px}}
+.muted{{color:var(--muted)}} .strike{{text-decoration:line-through;opacity:.55}}
+.tiles{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:18px 0}}
+.tile{{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:16px 18px;cursor:pointer;transition:transform .12s}}
+.tile:hover{{transform:translateY(-1px)}}
+.tile .n{{font-size:26px;font-weight:750;letter-spacing:-.02em}}
+.tile .n em{{font-style:normal;color:var(--bad);font-size:14px;font-weight:650}}
+.tile .l{{color:var(--muted);font-size:13px;font-weight:550}}
+.card,.pane{{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:16px 18px;margin:14px 0}}
+h3{{margin:0 0 10px;font-size:15px}}
+.chip{{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600;padding:2px 10px;border-radius:99px;background:var(--surface2);border:1px solid var(--line);color:var(--muted);text-decoration:none}}
+.chip.on{{background:var(--accent-soft);color:var(--accent);border-color:var(--accent-soft)}}
+.chip.ok{{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 30%,transparent);background:color-mix(in srgb,var(--ok) 9%,transparent)}}
+.chip.bad{{color:var(--bad)}}
+.spin{{display:inline-block;animation:sp 1s linear infinite}}
+@keyframes sp{{to{{transform:rotate(360deg)}}}}
+.mcards{{display:grid;grid-template-columns:1fr 1fr;gap:12px}}
+.mcard{{background:var(--surface);border:1px solid var(--line);border-left:3px solid transparent;border-radius:14px;padding:14px 16px;cursor:pointer;transition:all .12s}}
+.mcard:hover{{border-left-color:var(--accent);transform:translateY(-1px)}}
+.mcard p{{margin:6px 0 10px;color:var(--muted);font-size:13.5px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}}
+.meta{{display:flex;gap:8px;align-items:center;color:var(--muted);font-size:12.5px;flex-wrap:wrap}}
+.av{{width:22px;height:22px;border-radius:50%;display:inline-grid;place-items:center;font-size:9.5px;font-weight:750;color:#fff;border:2px solid var(--surface);margin-left:-6px;vertical-align:middle}}
+.av:first-child{{margin-left:0}}
+.av.sm{{width:18px;height:18px;font-size:8px}}
+.av.lg{{width:26px;height:26px;font-size:11px}}
+.sp0{{background:var(--sp0)}}.sp1{{background:var(--sp1)}}.sp2{{background:var(--sp2)}}.sp3{{background:var(--sp3)}}
+.sp4{{background:var(--sp4)}}.sp5{{background:var(--sp5)}}.sp6{{background:var(--sp6)}}.sp7{{background:var(--sp7)}}
+.player{{position:sticky;top:58px;z-index:4;background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:12px 16px;margin:14px 0;box-shadow:0 10px 30px rgba(16,24,20,.08);display:flex;gap:12px;align-items:center}}
+.pbtn{{width:34px;height:34px;border-radius:50%;background:var(--accent);color:#fff;border:none;cursor:pointer;font-size:12px;display:grid;place-items:center;flex:none}}
+.pbtn.sec{{background:var(--surface2);color:var(--ink);border:1px solid var(--line);width:28px;height:28px;font-size:11px}}
+.wave{{flex:1;display:flex;align-items:center;gap:2px;height:30px;cursor:pointer}}
+.wave i{{flex:1;background:var(--line);border-radius:2px;min-height:2px;transition:background .1s}}
+.wave i.on{{background:var(--accent)}}
+.tl{{font-variant-numeric:tabular-nums;font-size:12px;color:var(--muted);white-space:nowrap}}
+.speed{{border:1px solid var(--line);background:var(--surface2);border-radius:99px;padding:3px 10px;font-size:12px;font-weight:650;cursor:pointer;color:var(--ink)}}
+.mgrid{{display:grid;grid-template-columns:42% 1fr;gap:14px;align-items:start}}
+@media(max-width:960px){{.mgrid{{grid-template-columns:1fr}}.tiles{{grid-template-columns:1fr 1fr}}.shell{{grid-template-columns:1fr}}.rail{{display:none}}.brand{{display:block}}.player{{top:52px}}}}
+.tr{{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:8px;max-height:calc(100vh - 210px);overflow:auto;position:sticky;top:132px}}
+.trow{{display:grid;grid-template-columns:56px 30px 1fr;gap:10px;padding:7px 10px;border-radius:10px;align-items:baseline;position:relative}}
+.trow:hover{{background:var(--surface2)}}
+.trow.now{{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}}
+.trow.hidden{{display:none}}
+.trow .ts{{font:12px ui-monospace,monospace;color:var(--muted);font-variant-numeric:tabular-nums;padding-top:3px}}
+.spk{{border:none;background:none;cursor:pointer;padding:0}}
+.trow .txt{{font-size:15.5px}}
+.tools{{position:absolute;right:8px;top:3px;display:none;gap:3px}}
+.trow:hover .tools{{display:flex}}
+.tools button{{border:1px solid var(--line);background:var(--surface);border-radius:7px;font-size:11px;padding:2px 7px;cursor:pointer;color:var(--muted)}}
+.trow.pickstart .ts{{color:var(--accent);font-weight:700}}
+mark{{background:var(--mark);border-radius:3px;padding:0 2px}}
+.act{{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px dashed var(--line)}}
+.act:last-child{{border:none}} .act.overdue{{color:var(--bad)}}
+.cbx{{width:18px;height:18px;border-radius:6px;border:1.5px solid var(--line);flex:none;margin-top:2px;display:grid;place-items:center;color:#fff;font-size:11px;cursor:pointer;background:var(--surface)}}
+.cbx.on{{background:var(--accent);border-color:var(--accent)}}
+.bar{{height:8px;background:var(--surface2);border-radius:99px;flex:1;overflow:hidden}}
+.bar i{{display:block;height:100%;background:var(--accent);border-radius:99px}}
+.talk{{display:flex;gap:10px;align-items:center;margin:7px 0;font-size:13.5px}}
+ul.plain{{margin:6px 0;padding-left:20px}}
+.owner-head{{display:flex;gap:10px;align-items:center;justify-content:space-between;position:sticky;top:58px;background:var(--surface);z-index:2;padding-bottom:6px;border-bottom:1px solid var(--line);margin-bottom:4px}}
+.owner{{cursor:pointer;display:inline-flex;gap:8px;align-items:center;border-radius:8px;padding:2px 6px}}
+.owner:hover{{background:var(--accent-soft)}}
+button{{padding:8px 14px;border:1px solid var(--line);border-radius:10px;background:var(--surface);cursor:pointer;font-size:14px;color:var(--ink)}}
+button.go{{background:var(--accent);color:#fff;border-color:var(--accent)}}
+button.danger:hover{{border-color:var(--bad);color:var(--bad)}}
+button.mini{{padding:2px 9px;font-size:12px;border-radius:8px}}
+.ghost{{border:none;background:none;font-size:15px;color:var(--muted);cursor:pointer}}
+input[type=search],input[type=text],select{{padding:8px 12px;border:1px solid var(--line);border-radius:10px;font-size:14.5px;background:var(--surface);color:var(--ink)}}
+input.wide{{flex:1;min-width:220px}}
+.row{{display:flex;gap:10px;flex-wrap:wrap;align-items:center}}
+.notice{{border-left:4px solid var(--warn);background:color-mix(in srgb,var(--warn) 8%,transparent);padding:10px 14px;border-radius:10px;margin:12px 0;font-size:14px}}
+.empty{{text-align:center;padding:60px 20px;background:var(--surface);border:1px solid var(--line);border-radius:20px;margin:20px 0}}
+.eg{{font-size:44px;margin-bottom:8px}}
+.toast{{position:fixed;bottom:20px;right:20px;background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:12px;font-size:14px;opacity:0;transform:translateY(8px);transition:all .18s;z-index:50;pointer-events:none}}
+.toast.on{{opacity:1;transform:none}}
+.sk{{background:var(--surface2);border-radius:8px;height:12px;position:relative;overflow:hidden;margin:8px 0}}
+.sk::after{{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(128,128,128,.12),transparent);animation:sh 1.2s infinite}}
+@keyframes sh{{from{{transform:translateX(-100%)}}to{{transform:translateX(100%)}}}}
+.evs .evline,.evline{{display:grid;grid-template-columns:56px auto 1fr;gap:10px;font-size:13px;padding:4px 0}}
+.evs .dot{{width:8px;height:8px;border-radius:50%;background:var(--line);margin-top:6px}}
+.evs .dot.ok{{background:var(--accent)}}
+.chat{{display:flex;flex-direction:column;gap:10px;margin:16px 0;max-width:760px}}
+.bubble{{max-width:75%;border-radius:16px;padding:10px 14px;font-size:14.5px}}
+.bubble.q{{margin-left:auto;background:var(--accent);color:#fff;border-bottom-right-radius:5px}}
+.bubble.a{{background:var(--surface);border:1px solid var(--line);border-bottom-left-radius:5px;white-space:pre-wrap}}
+.cites{{margin-top:8px}} .cite{{display:inline-flex;margin:2px 6px 2px 0;font-size:12px;color:var(--accent);background:var(--accent-soft);border-radius:99px;padding:2px 10px;text-decoration:none}}
+.askbar{{position:sticky;bottom:14px;background:var(--surface);border:1px solid var(--line);border-radius:99px;padding:7px 14px;display:flex;gap:10px;box-shadow:0 10px 30px rgba(16,24,20,.10);max-width:760px;align-items:center}}
+.askbar input{{border:none;outline:none;flex:1;font:inherit;background:none;color:var(--ink)}}
+.def{{display:grid;grid-template-columns:150px 1fr;gap:10px;padding:6px 0;border-bottom:1px dashed var(--line);font-size:14px}}
+audio{{width:100%;margin:4px 0}}
+pre.transcript{{white-space:pre-wrap;font:13.5px/1.6 ui-monospace,monospace;background:var(--surface2);padding:14px;border-radius:10px;overflow-x:auto}}
+#pal{{position:fixed;inset:0;background:rgba(10,14,12,.45);z-index:40;display:grid;place-items:start center;padding-top:12vh}}
+.pal{{width:min(560px,92vw);background:var(--surface);border:1px solid var(--line);border-radius:16px;box-shadow:0 20px 60px rgba(0,0,0,.25);overflow:hidden}}
+.pal input{{width:100%;border:none;outline:none;padding:14px 18px;font:15px system-ui;background:var(--surface);color:var(--ink);border-bottom:1px solid var(--line)}}
+#palr{{max-height:50vh;overflow:auto;padding:6px}}
+.palgroup{{font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;padding:8px 10px 2px}}
+.palrow{{padding:8px 12px;border-radius:9px;cursor:pointer;font-size:14px}}
+.palrow:hover,.palrow.sel{{background:var(--accent-soft)}}
+</style></head><body>
+<div class="shell">
+<aside class="rail">
+<div class="logo"><span class="dot">H</span> Huddle</div>
+<nav>
+<a href="/" class="{on_home}">◷ Home</a>
+<a href="/tasks" class="{on_tasks}">✓ Tasks {cnt_tasks}</a>
+<a href="/ask" class="{on_ask}">✦ Ask Huddle</a>
+<a href="/search" class="{on_search}">⌕ Search</a>
+<a href="/settings" class="{on_settings}">⚙ Settings</a>
+</nav>
+<div class="drop">⬇ <b>Drop a recording</b><br>into <b>Huddle/Inbox</b> in pCloud</div>
+</aside>
+<div style="min-width:0">
+<div class="top"><span class="brand">Huddle</span>
+<div class="pill" onclick="document.getElementById('pal').hidden=false">⌕ Search or jump… <span class="kbd" style="margin-left:auto">⌘K</span></div>
+<button id="themebtn" title="Light/dark">◐</button></div>
+<main>{body}</main>
+</div></div>
+<div id="pal" hidden><div class="pal"><input id="palq" placeholder="Search or jump…"><div id="palr"></div></div></div>
+<script src="/app.js"></script>
+</body></html>"""
+
+
+# ---- http handler -----------------------------------------------------------
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # keep the console quiet
         pass
@@ -582,11 +957,9 @@ class Handler(BaseHTTPRequestHandler):
         path, qs = parsed.path, parse_qs(parsed.query)
         try:
             if path in ("/", ""):
-                return self._send(page_home(qs))
-            if path == "/search":
-                return self._send(page_home(qs))
+                return self._send(page_home())
             if path == "/tasks":
-                return self._send(page_tasks())
+                return self._send(page_tasks((qs.get("f", ["open"])[0] or "open")))
             if path == "/ask":
                 return self._send(page_ask(qs))
             if path == "/search":
@@ -596,37 +969,37 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/app.js":
                 js, ctype = page_appjs()
                 return self._send(js, ctype=ctype)
+            if path == "/palette":
+                return self._send(json.dumps(self.palette(qs.get("q", [""])[0])), ctype="application/json")
             if path.startswith("/recording/"):
                 return self._serve_recording(int(path.split("/")[2]))
             if path.startswith("/clip/"):
-                _, _, folder, name = path.split("/", 3)
-                base = os.path.realpath(os.path.join(WATCHER.clips_dir, unquote(folder)))
-                dest = os.path.realpath(os.path.join(base, unquote(name)))
-                if not dest.startswith(os.path.realpath(WATCHER.clips_dir) + os.sep) or not os.path.isfile(dest):
-                    return self._send(layout("<div class='card'>No such clip.</div>"), code=404)
-                with open(dest, "rb") as f:
-                    data = f.read()
-                self.send_response(200)
-                self.send_header("Content-Type", "audio/mpeg")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-                return
+                return self._serve_clip(path)
             if path.startswith("/meeting/"):
                 mid = int(path.split("/")[2])
                 return self._send(page_meeting(mid))
             if path == "/healthz":
                 return self._send("ok", ctype="text/plain")
-            return self._send(layout("<div class='card'>Not found.</div>"), code=404)
+            return self._send(page_shell("<div class='empty'><b>Not found.</b></div>"), code=404)
         except Exception as exc:  # noqa: BLE001
             log.exception("request failed: %s", path)
-            return self._send(layout(f"<div class='card'>Something broke: {esc(exc)}</div>"), code=500)
+            return self._send(page_shell(f"<div class='notice'>Something broke: {esc(exc)}</div>"), code=500)
+
+    def palette(self, q):
+        like = f"%{q}%"
+        meetings = store.all_rows(
+            "select id, title, source_name from meetings where title like ? or source_name like ?"
+            " or summary like ? order by id desc limit 5", (like, like, like)) if q else \
+            store.all_rows("select id, title, source_name from meetings order by id desc limit 5")
+        tasks = store.all_rows(
+            "select meeting_id, task from action_items where done=0 and task like ? limit 5", (like,)) if q else []
+        return {"meetings": meetings, "tasks": tasks}
 
     def _serve_recording(self, mid):
         """Stream the archived recording with HTTP Range so seeking works."""
         path = WATCHER.recording_path(mid)
         if not path:
-            return self._send(layout("<div class='card'>No recording is archived for this meeting yet.</div>"), code=404)
+            return self._send(page_shell("<div class='empty'><b>No recording is archived for this meeting yet.</b></div>"), code=404)
         size = os.path.getsize(path)
         ctype = "audio/mpeg" if path.endswith((".mp3", ".m4a", ".aac", ".opus")) else "audio/wav" if path.endswith(".wav") else "video/mp4"
         start, end, code = 0, size - 1, 200
@@ -647,19 +1020,46 @@ class Handler(BaseHTTPRequestHandler):
         if code == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
-        with open(path, "rb") as f:
-            f.seek(start)
-            remaining = length
-            while remaining > 0:
-                chunk = f.read(min(262144, remaining))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                remaining -= len(chunk)
+        try:
+            with open(path, "rb") as f:
+                f.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = f.read(min(262144, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+
+    def _serve_clip(self, path):
+        try:
+            _, _, folder, name = path.split("/", 3)
+        except ValueError:
+            return self._send(page_shell("<div class='empty'><b>No such clip.</b></div>"), code=404)
+        dest = os.path.realpath(os.path.join(WATCHER.clips_dir, unquote(folder), unquote(name)))
+        if not dest.startswith(os.path.realpath(WATCHER.clips_dir) + os.sep) or not os.path.isfile(dest):
+            return self._send(page_shell("<div class='empty'><b>No such clip.</b></div>"), code=404)
+        with open(dest, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (ConnectionResetError, BrokenPipeError):
+            pass
 
     def _read_post(self):
         length = int(self.headers.get("Content-Length") or 0)
         return parse_qs(self.rfile.read(length).decode())
+
+    def _redirect(self, where):
+        self.send_response(303)
+        self.send_header("Location", where)
+        self.end_headers()
 
     def do_POST(self):
         path = urlparse(self.path).path
@@ -668,10 +1068,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/digest":
                 written = WATCHER.write_digest(force=True)
                 log.info("digest written: %s", written)
-                self.send_response(303)
-                self.send_header("Location", "/tasks")
-                self.end_headers()
-                return
+                return self._redirect("/tasks")
+            if path == "/person" and len(parts) >= 2 and parts[1] == "rename":
+                form = self._read_post()
+                store.rename_person((form.get("old") or [""])[0], (form.get("new") or [""])[0])
+                return self._redirect("/tasks")
             if path == "/settings" and len(parts) >= 2:
                 form = self._read_post()
                 if parts[1] == "topics":
@@ -680,25 +1081,19 @@ class Handler(BaseHTTPRequestHandler):
                     store.set_setting("vocabulary", (form.get("vocab") or [""])[0].strip())
                 elif parts[1] == "style":
                     store.set_setting("style", (form.get("style") or ["general"])[0].strip())
-                self.send_response(303)
-                self.send_header("Location", "/settings")
-                self.end_headers()
-                return
-            if path == "/person" and len(parts) >= 2 and parts[1] == "rename":
-                form = self._read_post()
-                store.rename_person((form.get("old") or [""])[0], (form.get("new") or [""])[0])
-                self.send_response(303)
-                self.send_header("Location", "/tasks")
-                self.end_headers()
-                return
+                return self._redirect("/settings")
             if len(parts) == 3 and parts[1] == "action" and parts[2] == "toggle" and parts[0].isdigit():
                 store.run("update action_items set done = 1 - done where id=?", (int(parts[0]),))
-                meeting_id = store.one("select meeting_id from action_items where id=?", (int(parts[0]),))
-                if meeting_id:
-                    WATCHER.rewrite_markdown(meeting_id["meeting_id"])
+                row = store.one("select meeting_id from action_items where id=?", (int(parts[0]),))
+                if row:
+                    WATCHER.rewrite_markdown(row["meeting_id"])
                 return self._send("ok", ctype="text/plain")
             if len(parts) == 3 and parts[0] == "meeting":
                 mid = int(parts[1])
+                if parts[2] == "rerun":
+                    threading.Thread(target=WATCHER.reprocess, args=(mid,),
+                                     name="huddle-rerun", daemon=True).start()
+                    return self._redirect(f"/meeting/{mid}")
                 if parts[2] == "rename":
                     form = self._read_post()
                     speaker = (form.get("speaker") or [""])[0]
@@ -707,14 +1102,8 @@ class Handler(BaseHTTPRequestHandler):
                         store.run("update transcript_lines set speaker=? where meeting_id=? and speaker=?",
                                   (name, mid, speaker))
                         WATCHER.rewrite_markdown(mid)
-                    self.send_response(303)
-                    self.send_header("Location", f"/meeting/{mid}")
-                    self.end_headers()
-                    return
-                if parts[2] == "rerun":
-                    threading.Thread(target=WATCHER.reprocess, args=(mid,),
-                                     name="huddle-rerun", daemon=True).start()
-                elif parts[2] == "title":
+                    return self._redirect(f"/meeting/{mid}")
+                if parts[2] == "title":
                     form = self._read_post()
                     title = (form.get("title") or [""])[0].strip()
                     if title:
@@ -723,7 +1112,8 @@ class Handler(BaseHTTPRequestHandler):
                         if m:
                             store.fts_update(mid, m["title"], m["summary"], m["transcript_text"])
                             WATCHER.rewrite_markdown(mid)
-                elif parts[2] == "clip":
+                    return self._redirect(f"/meeting/{mid}")
+                if parts[2] == "clip":
                     form = self._read_post()
                     start = float((form.get("start") or ["0"])[0])
                     end = float((form.get("end") or ["0"])[0])
@@ -732,24 +1122,17 @@ class Handler(BaseHTTPRequestHandler):
                             WATCHER.make_clip(mid, start, end)
                         except Exception as exc:  # noqa: BLE001
                             log.exception("clip failed: %s", exc)
-                elif parts[2] == "delete":
+                    return self._redirect(f"/meeting/{mid}")
+                if parts[2] == "delete":
                     store.run("delete from meetings where id=?", (mid,))
-                    self.send_response(303)
-                    self.send_header("Location", "/")
-                    self.end_headers()
-                    return
-                elif parts[2] == "retry":
+                    return self._redirect("/")
+                if parts[2] == "retry":
                     WATCHER.retry(mid)
-                self.send_response(303)
-                self.send_header("Location", f"/meeting/{mid}")
-                self.end_headers()
-                return
-            self.send_response(303)
-            self.send_header("Location", "/")
-            self.end_headers()
+                    return self._redirect(f"/meeting/{mid}")
+            return self._redirect("/")
         except Exception as exc:  # noqa: BLE001
             log.exception("post failed: %s", path)
-            return self._send(layout(f"<div class='card'>Something broke: {esc(exc)}</div>"), code=500)
+            return self._send(page_shell(f"<div class='notice'>Something broke: {esc(exc)}</div>"), code=500)
 
 
 def main():
