@@ -12,7 +12,7 @@ import sys
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 import database as store
 import summarize
@@ -433,6 +433,8 @@ def page_meeting(mid):
                 + ("<div class='sk' style='width:90%'></div><div class='sk' style='width:70%'></div>"
                    "<div class='sk' style='width:80%'></div>" if m["status"] == "working" else "")
                 + (f"<div class='notice'>{esc(m['error'])}</div>" if m["error"] else "")
+                + (f"<form method='post' action='/meeting/{mid}/retry' style='margin:10px 0'>"
+                   f"<button class='go'>Retry this recording</button></form>" if m["status"] == "error" else "")
                 + f"<div class='evs'>{timeline}</div></div>")
     else:
         act_html = "<div class='acts'>" + "".join(
@@ -1153,7 +1155,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif parts[1] == "style":
                     store.set_setting("style", (form.get("style") or ["general"])[0].strip())
                 return self._redirect("/settings")
-            if len(parts) == 3 and parts[1] == "action" and parts[2] == "toggle" and parts[0].isdigit():
+            if len(parts) == 3 and parts[0] == "action" and parts[2] == "toggle" and parts[1].isdigit():
                 store.run("update action_items set done = 1 - done where id=?", (int(parts[0]),))
                 row = store.one("select meeting_id from action_items where id=?", (int(parts[0]),))
                 if row:
