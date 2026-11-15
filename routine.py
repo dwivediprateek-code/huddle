@@ -171,6 +171,27 @@ def ensure_summary(meeting, st):
         return False
 
 
+def server_log_age():
+    """Minutes since the server last wrote anything (chunk progress lands here)."""
+    best = None
+    for p in ("/tmp/opencode/huddle-server.log", os.path.join(LOG_DIR, "server.out")):
+        try:
+            age = (time.time() - os.path.getmtime(p)) / 60
+            best = age if best is None else min(best, age)
+        except OSError:
+            continue
+    return best
+
+
+def progress_age(meeting_id):
+    """The freshest evidence of progress: DB event or server log write."""
+    ages = [last_event_age(meeting_id)]
+    la = server_log_age()
+    if la is not None:
+        ages.append(la)
+    return min(ages)
+
+
 def cycle(st):
     inbox = os.path.expanduser("~/pCloudDrive/Huddle/Inbox")
     paused = (one("select value from settings where key='queue_paused'") or {"value": ""})["value"] == "1"
@@ -186,7 +207,7 @@ def cycle(st):
     working = rows("select * from meetings where status='working'")
     if working:
         for m in working:
-            age = last_event_age(m["id"])
+            age = progress_age(m["id"])
             if age > STUCK_MIN:
                 log(f"STUCK    meeting {m['id']} ({m['source_name']}) — no progress for {age:.0f} min; restarting")
                 if start_server():
@@ -194,7 +215,7 @@ def cycle(st):
                     log("server restarted after stuck job")
                 return
         log(f"OK       {len(working)} job(s) running, newest progress "
-            f"{max(last_event_age(m['id']) for m in working):.0f} min ago")
+            f"{max(progress_age(m['id']) for m in working):.0f} min ago")
         return
 
     # Nothing running: clean up failures and thin summaries.
