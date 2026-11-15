@@ -13,6 +13,20 @@ from watch import Watcher
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
+def load_env():
+    """Read .env from this folder; real environment wins."""
+    try:
+        with open(os.path.join(ROOT, ".env")) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, _, value = line.partition("=")
+                    os.environ.setdefault(key.strip(), value.strip().strip('"'))
+    except FileNotFoundError:
+        pass
+
+load_env()
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 log = logging.getLogger("huddle")
 
