@@ -174,7 +174,10 @@ def page_home():
     meetings = store.all_rows("select * from meetings order by id desc limit 12")
     pending = [m for m in meetings if m["status"] in ("queued", "working")]
     inbox_files = 0
+    inbox_names = []
     try:
+        inbox_names = sorted(n for n in os.listdir(WATCHER.watch_dir)
+                             if not n.startswith(".") and transcribe.is_audio(n))
         inbox_files = len([n for n in os.listdir(WATCHER.watch_dir) if not n.startswith(".")])
     except OSError:
         pass
@@ -254,7 +257,17 @@ def page_home():
             for t in topic_list)
         topics_html = f"<div class='card'><h3>Topics this week</h3>{chips}</div>"
 
-    body = notice + f"""
+    queue_html = ""
+    if inbox_names:
+        current = store.one("select title, source_name from meetings where status='working' order by id desc limit 1")
+        waiters = "".join(f"<div class='act'><span class='chip'>queued</span><span>{esc(n)}</span></div>"
+                           for n in inbox_names[:6])
+        note = (f"Waiting for <b>{esc(current['title'] or current['source_name'])}</b> to finish"
+                if current else "The next one starts shortly")
+        queue_html = (f"<div class='card'><h3>Queue</h3><p class='sub' style='margin:0 0 8px'>"
+                      f"Recordings process one at a time — {note}.</p>{waiters}</div>")
+
+    body = notice + queue_html + f"""
 <h1>Good day</h1><div class="sub">{esc(datetime.date.today().strftime('%A, %d %b'))} · {inbox_files} file(s) waiting in the Inbox · {len(pending)} processing</div>
 <div class="tiles">
   <div class="tile" onclick="location.href='/'"><div class="n">{n_week}</div><div class="l">Meetings this week</div></div>

@@ -32,7 +32,7 @@ class Watcher:
         self.work_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "media", "work")
         self.whisper_model = whisper_model
         self.llm_model = llm_model
-        self.lock = threading.Lock()   # one meeting at a time: whisper and Ollama share the box
+        self.lock = threading.RLock()   # one job at a time: whisper, diarization and Ollama share the box
         self.thread = None
 
     def ensure_folders(self):
@@ -150,6 +150,10 @@ class Watcher:
             path = os.path.join(self.watch_dir, name)
             if not os.path.isfile(path) or not self._stable(path):
                 continue
+            # Belt and braces: never start while any meeting is still working.
+            running = store.one("select count(*) c from meetings where status='working'")
+            if running and running["c"]:
+                break
             if not self.lock.acquire(blocking=False):
                 break  # a meeting is running; catch this file on a later pass
             try:
@@ -273,35 +277,37 @@ class Watcher:
         return base
 
     def resummarize(self, meeting_id):
-        """Re-run only the summary from the saved transcript (fast, keeps labels)."""
+        """Re-run only the summary from the saved transcript (fast, keeps labels).
+        Waits for any running job first (one job at a time)."""
         m = store.one("select * from meetings where id=?", (meeting_id,))
         if not m or not m["transcript_text"]:
             return
-        store.set_status(meeting_id, "working", "Summarizing")
-        store.log_event(meeting_id, "Re-summarizing from the saved transcript")
-        try:
-            result = summarize.summarize(m["transcript_text"], self.llm_model,
-                                         known_people=store.known_people(),
-                                         style=store.get_setting("style", "general"))
-            for item in result.get("action_items") or []:
-                item["owner"] = store.canonical_owner(item.get("owner"))
-            prev_done = {a["task"].strip().lower(): a["done"] for a in
-                         store.all_rows("select task, done from action_items where meeting_id=?", (meeting_id,))}
-            result.update(duration=m["duration"], language=m["language"],
-                          speaker_count=m["speakers"], transcript_text=m["transcript_text"])
-            lines = [{"start": l["start"], "end": l["end"], "speaker": l["speaker"], "text": l["text"]}
-                     for l in store.all_rows(
-                         "select start, end, speaker, text from transcript_lines where meeting_id=? order by position",
-                         (meeting_id,))]
-            store.save_result(meeting_id, result, lines)
-            for a in store.all_rows("select id, task from action_items where meeting_id=?", (meeting_id,)):
-                if prev_done.get((a["task"] or "").strip().lower()):
-                    store.run("update action_items set done=1 where id=?", (a["id"],))
-            self.rewrite_markdown(meeting_id)
-            store.log_event(meeting_id, "Re-summary done")
-        except Exception as exc:  # noqa: BLE001
-            store.set_status(meeting_id, "error", "", str(exc))
-            store.log_event(meeting_id, f"Re-summary failed: {exc}")
+        with self.lock:
+            store.set_status(meeting_id, "working", "Summarizing")
+            store.log_event(meeting_id, "Re-summarizing from the saved transcript")
+            try:
+                result = summarize.summarize(m["transcript_text"], self.llm_model,
+                                             known_people=store.known_people(),
+                                             style=store.get_setting("style", "general"))
+                for item in result.get("action_items") or []:
+                    item["owner"] = store.canonical_owner(item.get("owner"))
+                prev_done = {a["task"].strip().lower(): a["done"] for a in
+                             store.all_rows("select task, done from action_items where meeting_id=?", (meeting_id,))}
+                result.update(duration=m["duration"], language=m["language"],
+                              speaker_count=m["speakers"], transcript_text=m["transcript_text"])
+                lines = [{"start": l["start"], "end": l["end"], "speaker": l["speaker"], "text": l["text"]}
+                         for l in store.all_rows(
+                             "select start, end, speaker, text from transcript_lines where meeting_id=? order by position",
+                             (meeting_id,))]
+                store.save_result(meeting_id, result, lines)
+                for a in store.all_rows("select id, task from action_items where meeting_id=?", (meeting_id,)):
+                    if prev_done.get((a["task"] or "").strip().lower()):
+                        store.run("update action_items set done=1 where id=?", (a["id"],))
+                self.rewrite_markdown(meeting_id)
+                store.log_event(meeting_id, "Re-summary done")
+            except Exception as exc:  # noqa: BLE001
+                store.set_status(meeting_id, "error", "", str(exc))
+                store.log_event(meeting_id, f"Re-summary failed: {exc}")
 
     def write_markdown(self, meeting_id, result):
         import textwrap
@@ -503,44 +509,31 @@ class Watcher:
 
     def reprocess(self, meeting_id):
         """Rerun a meeting. Full pipeline from the archived copy when available,
-        otherwise just the summary from the stored transcript."""
+        otherwise just the summary from the stored transcript. Waits for any
+        running job to finish first (one job at a time)."""
         m = store.one("select * from meetings where id=?", (meeting_id,))
         if not m:
             return
-        source = None
-        for d in (self.archive_dir, self.errors_dir, os.path.join(self.work_dir, "staging")):
-            cand = os.path.join(d, m["source_name"])
-            if os.path.isfile(cand):
-                source = cand
-                break
-        if source:
-            store.set_status(meeting_id, "working", "Re-running")
-            store.log_event(meeting_id, "Re-running the full pipeline")
-            try:
-                self._run(meeting_id, source, m["source_name"])
-            except Exception as exc:  # noqa: BLE001
-                store.set_status(meeting_id, "error", "", str(exc))
-                store.log_event(meeting_id, f"Re-run failed: {exc}")
-            return
-        if m["transcript_text"]:
-            store.set_status(meeting_id, "working", "Summarizing")
-            store.log_event(meeting_id, f"Re-running the summary with {self.llm_model}")
-        try:
-            result = summarize.summarize(m["transcript_text"], self.llm_model,
-                                         known_people=store.known_people())
-            for item in result.get("action_items") or []:
-                item["owner"] = store.canonical_owner(item.get("owner"))
-            result.update(duration=m["duration"], language=m["language"],
-                          speaker_count=m["speakers"], transcript_text=m["transcript_text"])
-            lines = [{"start": l["start"], "end": l["end"], "speaker": l["speaker"], "text": l["text"]}
-                     for l in store.all_rows(
-                         "select start, end, speaker, text from transcript_lines where meeting_id=? order by position",
-                         (meeting_id,))]
-            store.save_result(meeting_id, result, lines)
-            self.rewrite_markdown(meeting_id)
-            store.log_event(meeting_id, "Re-summary done")
-        except Exception as exc:  # noqa: BLE001
-            store.set_status(meeting_id, "error", "", str(exc))
+        with self.lock:
+            source = None
+            for d in (self.archive_dir, self.errors_dir, os.path.join(self.work_dir, "staging")):
+                cand = os.path.join(d, m["source_name"])
+                if os.path.isfile(cand):
+                    source = cand
+                    break
+            if source:
+                store.set_status(meeting_id, "working", "Re-running")
+                store.log_event(meeting_id, "Re-running the full pipeline")
+                try:
+                    self._run(meeting_id, source, m["source_name"])
+                except Exception as exc:  # noqa: BLE001
+                    store.set_status(meeting_id, "error", "", str(exc))
+                    store.log_event(meeting_id, f"Re-run failed: {exc}")
+                return
+            if m["transcript_text"]:
+                self.resummarize(meeting_id)  # re-entrant lock
+            else:
+                store.log_event(meeting_id, "Nothing to re-run: no archived recording and no transcript")
 
     def recording_path(self, meeting_id):
         """The archived recording for a meeting, or None."""
