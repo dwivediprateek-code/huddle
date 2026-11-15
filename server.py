@@ -932,6 +932,7 @@ input.wide{{flex:1;min-width:220px}}
 audio{{width:100%;margin:4px 0}}
 pre.transcript{{white-space:pre-wrap;font:13.5px/1.6 ui-monospace,monospace;background:var(--surface2);padding:14px;border-radius:10px;overflow-x:auto}}
 #pal{{position:fixed;inset:0;background:rgba(10,14,12,.45);z-index:40;display:grid;place-items:start center;padding-top:12vh}}
+#pal[hidden]{{display:none}}
 .pal{{width:min(560px,92vw);background:var(--surface);border:1px solid var(--line);border-radius:16px;box-shadow:0 20px 60px rgba(0,0,0,.25);overflow:hidden}}
 .pal input{{width:100%;border:none;outline:none;padding:14px 18px;font:15px system-ui;background:var(--surface);color:var(--ink);border-bottom:1px solid var(--line)}}
 #palr{{max-height:50vh;overflow:auto;padding:6px}}
