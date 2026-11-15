@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
@@ -263,7 +264,8 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 3 and parts[0] == "meeting":
                 mid = int(parts[1])
                 if parts[2] == "rerun":
-                    WATCHER.reprocess(mid)
+                    threading.Thread(target=WATCHER.reprocess, args=(mid,),
+                                     name="huddle-rerun", daemon=True).start()
                 elif parts[2] == "delete":
                     store.run("delete from meetings where id=?", (mid,))
                     self.send_response(303)
