@@ -220,13 +220,13 @@ def normalize(data):
     out["title"] = str(data.get("title") or "").strip()[:120]
     out["headline"] = str(data.get("headline") or "").strip()[:300]
     out["summary"] = str(data.get("summary") or "").strip()
-    out["notes"] = [str(d).strip() for d in (data.get("notes") or []) if str(d).strip()][:12]
+    out["notes"] = [str(d).strip() for d in _as_list(data.get("notes")) if str(d).strip()][:12]
     if not out["summary"] and out["notes"]:
         out["summary"] = " ".join(out["notes"][:8])
     if not out["title"]:
         out["title"] = (out["headline"] or out["summary"])[:60].strip(" .")
     out["insights"] = []
-    for raw in data.get("insights") or []:
+    for raw in _as_list(data.get("insights")):
         if isinstance(raw, dict):
             text = raw.get("point") or raw.get("insight") or raw.get("text") or raw.get("observation") or ""
             grounded = raw.get("grounded_in_text") or raw.get("evidence") or ""
@@ -262,7 +262,7 @@ def normalize(data):
     out["decisions"] = [str(d).strip() for d in _as_list(data.get("decisions")) if str(d).strip()]
     out["open_questions"] = [str(d).strip() for d in _as_list(data.get("open_questions")) if str(d).strip()]
     topics = []
-    for t in data.get("topics") or []:
+    for t in _as_list(data.get("topics")):
         t = str(t).strip()
         if t and t.lower() not in [x.lower() for x in topics]:
             topics.append(t)
