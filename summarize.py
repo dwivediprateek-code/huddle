@@ -8,7 +8,7 @@ import urllib.request
 log = logging.getLogger("huddle")
 
 OLLAMA_URL = os.environ.get("HUDDLE_OLLAMA_URL", "http://127.0.0.1:11434")
-CHUNK_CHARS = 6000  # ~1.5k tokens per chunk, well inside a 12b model's context
+CHUNK_CHARS = int(os.environ.get("HUDDLE_CHUNK_CHARS", "9000"))  # fewer, larger calls
 
 PROMPT = """You are an expert meeting analyst building a permanent record for someone who was not there. Read this part of a transcript and answer in JSON only, no markdown fences, with these keys:
 title: a specific working title for the meeting (6 words or fewer), or null for a fragment

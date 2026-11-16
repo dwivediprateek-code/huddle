@@ -214,7 +214,10 @@ class Watcher:
         store.set_status(meeting_id, "working", "Labeling speakers")
         if os.environ.get("HF_TOKEN"):
             store.log_event(meeting_id, "Labeling speakers with pyannote")
-            segments, speaker_count = transcribe.label_speakers(wav, segments)
+            sp_min = int(store.get_setting("speaker_min", "2") or 2)
+            sp_max = int(store.get_setting("speaker_max", "8") or 8)
+            segments, speaker_count = transcribe.label_speakers(
+                wav, segments, min_speakers=sp_min, max_speakers=sp_max)
             if speaker_count:
                 store.log_event(meeting_id, f"Found {speaker_count} speakers")
                 embeddings = transcribe.speaker_embeddings(wav, segments)

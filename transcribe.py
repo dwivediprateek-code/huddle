@@ -3,6 +3,10 @@ import logging
 import os
 import subprocess
 
+# Keep CPU math libraries from oversubscribing the 8 physical cores.
+os.environ.setdefault("OMP_NUM_THREADS", "8")
+os.environ.setdefault("MKL_NUM_THREADS", "8")
+
 log = logging.getLogger("huddle")
 
 AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".mp4", ".mov", ".mkv", ".webm", ".ogg", ".opus", ".aac", ".flac", ".wma", ".amr", ".3gp", ".aiff"}
@@ -47,7 +51,9 @@ def transcribe(wav, model_name, initial_prompt=None):
         raise RuntimeError("faster-whisper is not installed. Run ./setup.sh once, then restart Huddle.")
     if model_name not in _model_cache:
         _model_cache[model_name] = WhisperModel(
-            model_name, device="cpu", compute_type="int8", download_root=MODEL_DIR)
+            model_name, device="cpu", compute_type="int8", download_root=MODEL_DIR,
+            cpu_threads=int(os.environ.get("HUDDLE_WHISPER_THREADS", "8")),
+            num_workers=1)
     kwargs = {"vad_filter": True}
     if initial_prompt:
         kwargs["initial_prompt"] = (
@@ -61,6 +67,18 @@ def transcribe(wav, model_name, initial_prompt=None):
 MODEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "whisper")
 
 
+def diarize_device():
+    """cuda when a ROCm torch build can see the GPU, else cpu. Override: HUDDLE_DIARIZE_DEVICE."""
+    forced = os.environ.get("HUDDLE_DIARIZE_DEVICE", "auto").lower()
+    if forced in ("cpu", "cuda"):
+        return forced
+    try:
+        import torch
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    except Exception:
+        return "cpu"
+
+
 def label_speakers(wav, segments, min_speakers=1, max_speakers=8):
     """pyannote via WhisperX. Returns (segments with speaker labels, speaker count).
 
@@ -71,6 +89,15 @@ def label_speakers(wav, segments, min_speakers=1, max_speakers=8):
         from huggingface_hub import whoami
         whoami()  # fails fast with a clear error when HF_TOKEN is absent or wrong
         tok = os.environ.get("HF_TOKEN")
+        device = diarize_device()
+        if device == "cpu":
+            import torch
+            try:
+                torch.set_num_threads(int(os.environ.get("HUDDLE_TORCH_THREADS", "8")))
+                torch.set_num_interop_threads(1)
+            except Exception:
+                pass
+        log.info("diarization on %s", device)
         # PyTorch 2.6+ defaults torch.load(weights_only=True); pyannote 3.x
         # checkpoints need the permissive loader. Shim only inside this call.
         import torch
@@ -83,7 +110,20 @@ def label_speakers(wav, segments, min_speakers=1, max_speakers=8):
             except TypeError:  # pyannote.audio 3.x
                 pipeline = Pipeline.from_pretrained(
                     "pyannote/speaker-diarization-3.1", use_auth_token=tok)
-            result = pipeline(wav)
+            try:
+                pipeline.to(torch.device(device))
+            except Exception:
+                pass
+            for attr, val in (("segmentation_batch_size", 32), ("embedding_batch_size", 32)):
+                try:
+                    setattr(pipeline, attr, val)
+                except Exception:
+                    pass
+            bounds = {}
+            if max_speakers and max_speakers >= 1:
+                bounds["min_speakers"] = max(1, int(min_speakers))
+                bounds["max_speakers"] = int(max_speakers)
+            result = pipeline(wav, **bounds)
         finally:
             torch.load = _orig_load
         labels = sorted({label for _, _, label in result.itertracks(yield_label=True)})

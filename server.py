@@ -666,6 +666,15 @@ def page_settings():
  value="{esc(store.get_setting('vocabulary', ''))}" placeholder="Huddle, Prateek, pCloud"><button class="go">Save</button></div></form>
 <p class="sub" style="margin:8px 0 0">Names and jargon whispered to the model so it spells them right. Applies to new transcriptions.</p></div>
 
+<div class="card"><h3>Diarization</h3>
+<form method="post" action="/settings/speakers"><div class="row">
+<span class="sub">Speakers per meeting:</span>
+<input type="text" name="min" value="{store.get_setting('speaker_min', '2')}" style="width:70px" aria-label="minimum speakers">
+<span class="sub">to</span>
+<input type="text" name="max" value="{store.get_setting('speaker_max', '8')}" style="width:70px" aria-label="maximum speakers">
+<button class="go">Save</button></div></form>
+<p class="sub" style="margin:8px 0 0">A tight range is faster and more accurate. Device: <b>{esc(__import__('transcribe').diarize_device())}</b> · threads {esc(os.environ.get('HUDDLE_TORCH_THREADS', '8'))}.</p></div>
+
 <div class="card"><h3>Voice recognition and queue</h3>{voices_html}
 <p class="sub" style="margin:8px 0 0">When you name a speaker, Huddle stores their voice fingerprint and recognises them automatically in later meetings (needs a confident match, otherwise the speaker stays unnamed until you label them).</p>
 <form method="post" action="/settings/queue" style="margin-top:12px"><div class="row">
@@ -1302,6 +1311,14 @@ class Handler(BaseHTTPRequestHandler):
                     store.set_setting("vocabulary", (form.get("vocab") or [""])[0].strip())
                 elif parts[1] == "style":
                     store.set_setting("style", (form.get("style") or ["general"])[0].strip())
+                elif parts[1] == "speakers":
+                    try:
+                        lo = max(1, int((form.get("min") or ["2"])[0]))
+                        hi = max(lo, int((form.get("max") or ["8"])[0]))
+                        store.set_setting("speaker_min", str(lo))
+                        store.set_setting("speaker_max", str(hi))
+                    except ValueError:
+                        pass
                 elif parts[1] == "queue":
                     paused = "1" if (form.get("paused") or [""])[0] == "1" else ""
                     store.set_setting("queue_paused", paused)
