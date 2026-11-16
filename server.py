@@ -1286,7 +1286,9 @@ details.more summary{cursor:pointer;color:var(--accent);font-size:13.5px;font-we
 details.more summary::-webkit-details-marker{display:none}
 details.more summary::before{content:"▸ ";color:var(--muted)}
 details.more[open] summary::before{content:"▾ "}
-.decisions,.questions{list-style:none;padding:0;margin:0}
+.decisions,.questions,.insights{list-style:none;padding:0;margin:0}
+.insights li{display:flex;gap:10px;padding:9px 0;border-bottom:1px dashed var(--line);font-size:14px;line-height:1.65}
+.insights li:last-child{border-bottom:none;padding-bottom:0}
 .decisions li,.questions li{display:flex;gap:10px;padding:9px 0;border-bottom:1px dashed var(--line);font-size:14px;line-height:1.6}
 .decisions li:last-child,.questions li:last-child{border-bottom:none;padding-bottom:0}
 .ico{flex:none;width:19px;height:19px;border-radius:50%;display:grid;place-items:center;font-size:10px;font-weight:700;background:var(--accent-soft);color:var(--accent);margin-top:2px}

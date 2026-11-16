@@ -203,6 +203,17 @@ def _merge_naive(partials):
     return normalize(merged)
 
 
+def _as_list(value):
+    """Models sometimes return a string where a list was requested."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return [value]
+
+
 def normalize(data):
     """Coerce whatever the model returned into safe shapes."""
     out = {}
@@ -225,7 +236,7 @@ def normalize(data):
         elif str(raw).strip():
             out["insights"].append(str(raw).strip())
     out["insights"] = out["insights"][:6]
-    out["detailed_notes"] = [str(d).strip() for d in (data.get("detailed_notes") or [])
+    out["detailed_notes"] = [str(d).strip() for d in _as_list(data.get("detailed_notes"))
                              if str(d).strip()][:40]
     profiles = []
     for raw in data.get("speaker_profiles") or []:
@@ -247,9 +258,9 @@ def normalize(data):
             "evidence": str(raw.get("evidence") or "").strip()[:300],
         })
     out["speaker_profiles"] = profiles[:12]
-    out["quotes"] = [str(d).strip() for d in (data.get("quotes") or []) if str(d).strip()][:3]
-    out["decisions"] = [str(d).strip() for d in (data.get("decisions") or []) if str(d).strip()]
-    out["open_questions"] = [str(d).strip() for d in (data.get("open_questions") or []) if str(d).strip()]
+    out["quotes"] = [str(d).strip() for d in _as_list(data.get("quotes")) if str(d).strip()][:3]
+    out["decisions"] = [str(d).strip() for d in _as_list(data.get("decisions")) if str(d).strip()]
+    out["open_questions"] = [str(d).strip() for d in _as_list(data.get("open_questions")) if str(d).strip()]
     topics = []
     for t in data.get("topics") or []:
         t = str(t).strip()
