@@ -24,6 +24,11 @@
 - Settings: labelled fields, readable template names, voice profiles, queue switch, collapsible activity.
 - Waveform peaks normalised (they were a hairline); mobile shows every fourth bar; header no longer overflows.
 
+### Added
+
+- **Rewrite brief** — regenerates the 500–700 word summary from the stored notes in ~2 minutes, without re-transcribing or re-diarizing.
+- `test_unit.py` — 22 fast checks for owner matching, payload normalisation, merge fallbacks, and waveform peaks.
+
 ### Tested
 
 - `python3 test_ui.py` — 54 checks (pages, player, transcript, clips, renames, settings).

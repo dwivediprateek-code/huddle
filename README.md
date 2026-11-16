@@ -13,6 +13,7 @@ Full behaviour is in [SPEC.md](SPEC.md); the product roadmap is in [PLAN.md](PLA
 - **Voice recognition**: name a speaker once and Huddle recognises them by voice in later meetings
 - **Tasks** view across meetings, weekly **digest**, Markdown copies of everything in pCloud
 - **Ask Huddle**: questions answered from your transcripts, with citations
+- **Rewrite brief**: rebuild the long summary from saved notes in ~2 minutes (no re-transcription)
 - **Waveform player**, soundbite clips, meeting templates, topic trackers, custom vocabulary
 
 Everything runs locally. Only model downloads touch the internet.

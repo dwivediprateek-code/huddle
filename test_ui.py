@@ -62,6 +62,7 @@ check("transcript rows", meet.count("class='trow'") > 500)
 check("clip tools", "clipbtn" in meet)
 check("player element", "id='player'" in meet)
 check("title rename button", 'id="titlebtn"' in meet)
+check("rewrite brief action present", "Rewrite brief" in meet)
 
 err_ids = [r[0] for r in db.execute("select id from meetings where status='error'").fetchall()]
 if err_ids:
