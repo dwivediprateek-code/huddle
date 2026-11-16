@@ -194,13 +194,27 @@ def known_people():
 
 
 def canonical_owner(name):
-    """Match an owner to a known person case-insensitively; register new people."""
+    """Match an owner to a known person case- and punctuation-insensitively."""
+    import difflib
+
     name = (name or "").strip()
     if not name:
         return ""
-    for p in known_people():
+    norm = re.sub(r"[^a-z0-9]", "", name.lower())
+    people = known_people()
+    for p in people:
         if p.lower() == name.lower():
             return p
+    for p in people:
+        if re.sub(r"[^a-z0-9]", "", p.lower()) == norm:
+            return p
+    best, score = None, 0.0
+    for p in people:
+        ratio = difflib.SequenceMatcher(None, norm, re.sub(r"[^a-z0-9]", "", p.lower())).ratio()
+        if ratio > score:
+            best, score = p, ratio
+    if best and score >= 0.88:
+        return best
     run("insert or ignore into people (name) values (?)", (name,))
     return name
 

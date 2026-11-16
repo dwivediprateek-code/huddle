@@ -27,13 +27,15 @@ Transcript part:
 {body}"""
 
 
-def _chat(model, prompt, json_mode=True, num_predict=None):
+def _chat(model, prompt, json_mode=True, num_predict=None, think=None):
     body = {
         "model": model, "prompt": prompt, "stream": False,
         "options": {"temperature": 0.2},
     }
     if json_mode:
         body["format"] = "json"
+    if think is not None:
+        body["think"] = think
     if num_predict:
         body["options"]["num_predict"] = num_predict
     req = urllib.request.Request(
@@ -305,14 +307,15 @@ Transcript excerpts:
 
 def answer(question, excerpts, model):
     """Ask Huddle: one Ollama call over search-found excerpts, retry on empty."""
-    body = "\n\n".join(excerpts)[:12000]
+    body = "\n\n".join(excerpts)[:8000]
     prompt = ASK_PROMPT.format(question=question, body=body)
     # gemma4 spends tokens on hidden reasoning before answering; a tight cap
     # leaves the visible response empty (done_reason=length).
-    text = _chat(model, prompt, json_mode=False, num_predict=700)
+    think = os.environ.get("HUDDLE_ASK_THINK", "0") == "1"
+    text = _chat(model, prompt, json_mode=False, num_predict=350, think=think)
     if not (text or "").strip():
         text = _chat(model, ASK_PROMPT.format(question=question, body=body[:6000]),
-                     json_mode=False, num_predict=None)
+                     json_mode=False, num_predict=350, think=think)
     return (text or "").strip()
 
 

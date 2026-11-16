@@ -97,7 +97,7 @@ check("every profile has embedding data", all(
 st, home, _ = get("/")
 check("home 200", st == 200)
 check("home lists latest meeting", "meeting with matt" in home or "Matt" in home)
-check("home shows meetings or a queue", "Recent meetings" in home or "Queue" in home)
+check("home shows meeting cards", home.count("class='mcard'") >= 2)
 check("home has stat tiles", "Meetings this week" in home and "Open action items" in home)
 
 st, tasks, _ = get("/tasks")
@@ -114,8 +114,8 @@ for mid in [m["id"] for m in meetings]:
 
 st, settings, _ = get("/settings")
 check("settings 200", st == 200)
-check("settings shows voice profiles", settings.count("sample(s)") >= 4)
-check("settings shows diarization device", "Device:" in settings)
+check("settings shows voice profiles", settings.count("Forget") >= 4)
+check("settings shows diarization device", "Running on" in settings)
 
 st, search, _ = get("/search?q=management&kind=transcripts")
 check("search 200 with hits", st == 200 and "mcard" in search)
@@ -147,7 +147,8 @@ except urllib.error.HTTPError as e:
 check("clip traversal blocked", st in (403, 404))
 
 # ---------- D. Mutations round-trip ----------
-aid, before = one("select id, done from action_items where done=0 limit 1")
+row = one("select id, done from action_items where done=0 limit 1")
+aid, before = (row["id"], row["done"]) if row else (None, None)
 if aid:
     post(f"/action/{aid}/toggle")
     after = one("select done from action_items where id=?", (aid,))["done"]

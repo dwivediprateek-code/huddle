@@ -178,6 +178,15 @@ def layout(body, nav="home", title=""):
 
 # ---- pages ------------------------------------------------------------------
 
+LANGUAGES = {"en": "English", "hi": "Hindi", "mr": "Marathi", "ta": "Tamil",
+             "te": "Telugu", "kn": "Kannada", "bn": "Bengali", "gu": "Gujarati",
+             "es": "Spanish", "fr": "French", "de": "German"}
+
+
+def lang_name(code):
+    return LANGUAGES.get((code or "").lower(), (code or "").upper())
+
+
 def greeting():
     h = __import__("datetime").datetime.now().hour
     return "Good morning" if h < 12 else "Good afternoon" if h < 17 else "Good evening"
@@ -400,7 +409,7 @@ def question_keywords(q):
     return [w for w in words if len(w) > 2 and w not in STOP][:8]
 
 
-def ask_search(q, limit=60):
+def ask_search(q, limit=30):
     """Find transcript lines matching any keyword, ranked by how many keywords hit."""
     kws = question_keywords(q)
     if not kws:
@@ -448,10 +457,12 @@ def page_ask(qs):
             title = r["title"] or "Meeting"
             if r["id"] in seen_mids:
                 group = next((e for e in excerpts if e["mid"] == r["id"]), None)
-                if group and len(group["lines"]) < 10:
+                if group and len(group["lines"]) < 4:
                     group["lines"].append(f"[{transcribe.format_ts(r['start'])}] {r['text']}")
                 continue
             seen_mids.add(r["id"])
+            if len(excerpts) >= 3:
+                break
             excerpts.append({"mid": r["id"], "title": title,
                              "lines": [f"[{transcribe.format_ts(r['start'])}] {r['text']}"]})
         if not excerpts:
@@ -591,7 +602,7 @@ def page_meeting(mid):
     if m["duration"]:
         meta_bits.append(f"{int(m['duration']//60)} min")
     if m["language"]:
-        meta_bits.append(esc(m["language"]))
+        meta_bits.append(esc(lang_name(m["language"])))
     if m["speakers"]:
         meta_bits.append(f"{m['speakers']} speakers")
     meta_html = "<span class='sep'></span>".join(f"<span>{b}</span>" for b in meta_bits)
@@ -680,7 +691,7 @@ def page_meeting(mid):
             except Exception as exc:  # noqa: BLE001
                 log.warning("peaks (lazy) failed: %s", exc)
                 peaks = [0.5] * 160
-        wave = "".join(f"<i style='height:{max(10, int(p * 100))}%'></i>" for p in peaks)
+        wave = "".join(f"<i style='height:{max(12, int(p * 100))}%'></i>" for p in peaks)
         player = (f"<div class='player' data-mid='{mid}'>"
                   f"<button class='pbtn' id='pp' title='Play/pause'>▶</button>"
                   f"<button class='pbtn sec' data-skip='-15' title='Back 15s'>↺</button>"
@@ -693,8 +704,18 @@ def page_meeting(mid):
 
     hint = ("<span class='chip'>Click ✂ on two lines to cut a clip</span>"
             if can_play and lines and m["status"] == "done" else "")
+    legend = ""
+    if lines:
+        seen = []
+        for l in lines:
+            if l["speaker"] and l["speaker"] not in seen:
+                seen.append(l["speaker"])
+        legend = "".join(
+            f"<button class='spk legend' data-speaker=\"{esc(sp)}\">{avatar(sp, 'sm')} {esc(sp)}</button>"
+            for sp in seen[:6])
+        legend = f"<div class='tr-legend'>{legend}</div>"
     right = (f"<div class='{tr_class}' data-meeting='{mid}'>"
-             f"<div class='tr-head'>{right_head}</div>"
+             f"<div class='tr-head'>{right_head}</div>{legend}"
              f"<div class='tr-body' id='tlines'>{transcript_html or '<p class=sub style=\"padding:12px\">Transcript not ready yet.</p>'}</div></div>")
 
     body = f"""
@@ -706,7 +727,7 @@ def page_meeting(mid):
 <form method="post" action="/meeting/{mid}/delete" onsubmit="return confirm('Delete this meeting?')"><button class="btn danger">Delete</button></form>
 </div></div>
 <div class="metabar">{meta_html} <span class="sep"></span> {status_chip(m)} {hint}</div>
-{ f'<div class="row" style="margin:-4px 0 14px">{topics_html}</div>' if topics else '' }
+{ f'<div class="row topics" style="margin:-4px 0 14px">{topics_html}</div>' if topics else '' }
 {player}
 <div class="mgrid"><div class="col">{left}</div>{right}</div>"""
     return page_shell(body, nav="home", title=m["title"] or m["source_name"])
@@ -1114,7 +1135,7 @@ html.dark{
 --shadow:0 1px 2px rgba(0,0,0,.25), 0 10px 30px rgba(0,0,0,.20);
 }
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow-wrap:break-word;transition:background .18s,color .18s}
+body{margin:0;overflow-x:hidden;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow-wrap:break-word;transition:background .18s,color .18s}
 a{color:var(--accent)}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
 h1{font-size:24px;line-height:1.25;letter-spacing:-.015em;margin:0;font-weight:720}
@@ -1234,6 +1255,10 @@ label.field{display:block;font-size:12.5px;font-weight:650;color:var(--muted);ma
 .tr-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line);background:var(--surface)}
 .tr-head h3{margin:0;font-size:12.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
 .tr-head input{margin-left:auto;max-width:220px;padding:6px 10px;font-size:13px}
+.tr-head{flex-wrap:wrap}
+.tr-legend{display:flex;gap:6px;padding:8px 12px;border-bottom:1px solid var(--line);background:var(--surface-2)}
+.legend{border:1px solid var(--line);background:var(--surface);border-radius:99px;padding:2px 10px 2px 4px;font-size:12px;font-weight:600;color:var(--muted);display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap}
+.legend:hover{color:var(--ink);border-color:var(--line-strong)}
 .tr-body{overflow:auto;padding:6px}
 .trow{display:grid;grid-template-columns:58px 26px 1fr;gap:9px;padding:7px 8px;border-radius:9px;align-items:baseline;position:relative;cursor:pointer}
 .trow:hover{background:var(--surface-2)}
@@ -1348,6 +1373,11 @@ pre.transcript{white-space:pre-wrap;font:13px/1.6 ui-monospace,monospace;backgro
 .col{display:block}
 }
 @media(max-width:960px){
+.top .btn{display:none}
+.pill{font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1 1 auto}
+.pill .kbd{display:none}
+.top{flex-wrap:nowrap}
+#themebtn{flex:none}
 .shell{display:block}
 .rail{display:none}
 .brand{display:block}
@@ -1374,6 +1404,14 @@ h1{font-size:20px}
 .def{grid-template-columns:96px 1fr}
 .trow-task{flex-wrap:wrap}
 .trow-task .src{max-width:100%;margin-left:0}
+.metabar .sep{display:none}
+.row.topics{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;padding-bottom:2px}
+.row.topics::-webkit-scrollbar{display:none}
+.wave{gap:1px}
+.wave i{min-width:2px}
+.wave i:nth-child(4n+2),.wave i:nth-child(4n+3),.wave i:nth-child(4n+4){display:none}
+.player .tl{padding:0 1px}
+.tr-legend{overflow-x:auto;scrollbar-width:none;flex-wrap:nowrap}
 }
 </style></head><body>
 <div class="shell">
@@ -1453,7 +1491,10 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/clip/"):
                 return self._serve_clip(path)
             if path.startswith("/meeting/"):
-                mid = int(path.split("/")[2])
+                try:
+                    mid = int(path.split("/")[2])
+                except (ValueError, IndexError):
+                    return self._send(page_shell("<div class='empty'><b>Not found.</b></div>"), code=404)
                 return self._send(page_meeting(mid))
             if path == "/healthz":
                 return self._send("ok", ctype="text/plain")

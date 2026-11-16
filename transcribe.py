@@ -172,12 +172,14 @@ def make_peaks(src, buckets=160):
         capture_output=True, check=True)
     data = array.array("f")
     data.frombytes(out.stdout[:buckets * 50 * 4])
-    peaks = []
+    raw = []
     for i in range(buckets):
         chunk = data[i * 50:(i + 1) * 50]
-        m = max((abs(x) for x in chunk), default=0.0)
-        peaks.append(round(min(1.0, m * 1.4), 3))
-    return peaks
+        raw.append(max((abs(x) for x in chunk), default=0.0))
+    top = max(raw) or 1.0
+    # Normalise so the loudest moment is full height, then ease quiet parts up
+    # a little so the waveform reads as a shape rather than a flat line.
+    return [round(min(1.0, (v / top) ** 0.6), 3) for v in raw]
 
 
 EMBED_CACHE = {}
