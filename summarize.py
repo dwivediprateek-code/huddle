@@ -66,7 +66,7 @@ def _merge(partials, model, style=""):
     prompt_tpl = """You are writing the permanent record of a meeting for someone who was not there. Below are detailed notes extracted from consecutive parts of one transcript. Merge them into one final JSON object with these keys:
 title: specific and descriptive, at most 6 words, never generic like "discussion" or "meeting"
 headline: one sentence that captures the single most important outcome
-summary: a thorough brief of 500-700 words in 4-5 paragraphs separated by blank lines: (1) context — who was involved, the purpose and setting; (2) the discussion in detail — the substance, arguments, trade-offs, examples and numbers actually mentioned; (3) decisions and their reasoning — what was agreed and why, including dissenting views; (4) implications, risks and open issues; (5) next steps and what to watch. Wrap the most important phrase in each paragraph in **double asterisks**. Write flowing prose, not bullet lists — the reader was not there and should be able to brief someone else after reading this.
+summary: two sentences of orientation for the brief writer (not the final summary)
 speaker_profiles: for each distinct speaker, one object with keys "speaker", "tone", "demeanour", "style", "mood", "patterns" (2-4 short repeated habits observed across the meeting, e.g. "answers with a counter-question before committing"), "evidence" (one short verbatim quote). Base these strictly on how they speak in the transcript — word choice, rhythm, hedging, question patterns, mood cues — and merge the per-chunk speaker notes; note where a reading changes during the meeting.
 detailed_notes: a complete, ordered record of everything substantive discussed — one entry per point, 15-30 entries. Prefix each with its topic, like "Pricing — the team agreed X because Y". Cover every topic and argument in the notes above; do not summarise away detail, do not repeat the same point twice.
 insights: 4-6 bullets of genuine synthesis — patterns, risks, implications, strengths or concerns, and what they mean next. Each must add interpretation beyond the summary; never restate it.
@@ -85,10 +85,10 @@ Notes:
         if style_line:
             prompt += "\nContext: " + style_line
         try:
-            data = _parse(_chat(model, prompt))
-            if data.get("summary"):
+            data = _parse(_chat(model, prompt, num_predict=2500))
+            if data.get("headline") or data.get("detailed_notes") or data.get("summary"):
                 return normalize(data)
-            log.warning("merge returned no summary at %d chars; retrying smaller", cap)
+            log.warning("merge returned no structure at %d chars; retrying smaller", cap)
         except Exception as exc:  # noqa: BLE001
             log.warning("merge failed at %d chars: %s", cap, exc)
     log.warning("merge exhausted; composing from chunk notes")
@@ -167,8 +167,12 @@ def _merge_naive(partials):
                 if v and v not in merged[k]:
                     merged[k].append(v)
         for item in p.get("action_items") or []:
-            key = (item.get("task") or "").lower()
-            if item.get("task") and key not in seen_tasks:
+            if isinstance(item, str):
+                item = {"task": item}
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("task") or "").lower()
+            if key and key not in seen_tasks:
                 seen_tasks.add(key)
                 merged["action_items"].append(item)
     merged["topics"] = merged["topics"][:6]
@@ -239,6 +243,8 @@ def normalize(data):
     for raw in data.get("action_items") or []:
         if isinstance(raw, str):
             raw = {"task": raw}
+        if not isinstance(raw, dict):
+            continue
         task = str(raw.get("task") or "").strip()
         if task:
             items.append({"task": task, "owner": str(raw.get("owner") or "").strip(),
