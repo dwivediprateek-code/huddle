@@ -1167,6 +1167,7 @@ h2{font-size:18px;margin:0;font-weight:700;letter-spacing:-.01em}
 .pill:hover{border-color:var(--line-strong)}
 .kbd{border:1px solid var(--line);border-radius:5px;padding:0 5px;font-size:11px;background:var(--surface-2);margin-left:auto}
 .brand{display:none;font-weight:750;font-size:16px}
+.mobile-only{display:none}
 .top .btn{margin-left:6px}
 main{padding:24px 28px 90px;max-width:1120px;margin:0 auto;width:100%}
 .mobilenav{display:none;gap:6px;overflow-x:auto;padding:8px 12px;border-bottom:1px solid var(--line);background:var(--bg);scrollbar-width:none}
@@ -1374,6 +1375,9 @@ pre.transcript{white-space:pre-wrap;font:13px/1.6 ui-monospace,monospace;backgro
 }
 @media(max-width:960px){
 .top .btn{display:none}
+.mobile-only{display:inline-flex}
+.pill{display:none}
+.brand{font-size:17px}
 .pill{font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1 1 auto}
 .pill .kbd{display:none}
 .top{flex-wrap:nowrap}
@@ -1435,6 +1439,7 @@ h1{font-size:20px}
 <span class="ctx">$page_title</span>
 <div class="pill" onclick="document.getElementById('pal').hidden=false">⌕ Search or jump… <span class="kbd">⌘K</span></div>
 <a class="btn" href="/ask">✦ Ask</a>
+<a class="iconbtn mobile-only" href="/search" title="Search">⌕</a>
 <button class="iconbtn" id="themebtn" title="Light/dark">◐</button>
 </div>
 <nav class="mobilenav">
