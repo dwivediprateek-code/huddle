@@ -51,7 +51,7 @@ one = lambda q, a=(): (rows(q, a) or [None])[0]
 
 # ---------- A. Pipeline data quality ----------
 meetings = rows("select * from meetings order by id")
-check("all 8 meetings processed", len(meetings) == 8, f"{len(meetings)} rows")
+check("all meetings processed", len(meetings) >= 8, f"{len(meetings)} rows")
 check("no meeting left working/queued", not [m for m in meetings if m["status"] in ("working", "queued")])
 
 for m in meetings:

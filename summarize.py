@@ -203,6 +203,22 @@ def _merge_naive(partials):
     return normalize(merged)
 
 
+def _clean_item(value):
+    """Flatten occasional dict-shaped strings like "{'point': '...'}"."""
+    import ast
+    text = str(value).strip()
+    if text.startswith("{") and ("'point'" in text or "'insight'" in text or '"point"' in text):
+        try:
+            d = ast.literal_eval(text)
+            if isinstance(d, dict):
+                main = d.get("point") or d.get("insight") or d.get("text") or d.get("note") or ""
+                grounded = d.get("grounded_in_text") or d.get("evidence") or ""
+                text = str(main).strip() + (f" — {str(grounded).strip()[:120]}" if grounded else "")
+        except Exception:
+            pass
+    return text.strip()
+
+
 def _as_list(value):
     """Models sometimes return a string where a list was requested."""
     if value is None:
@@ -220,7 +236,7 @@ def normalize(data):
     out["title"] = str(data.get("title") or "").strip()[:120]
     out["headline"] = str(data.get("headline") or "").strip()[:300]
     out["summary"] = str(data.get("summary") or "").strip()
-    out["notes"] = [str(d).strip() for d in _as_list(data.get("notes")) if str(d).strip()][:12]
+    out["notes"] = [_clean_item(d) for d in _as_list(data.get("notes")) if str(d).strip()][:12]
     if not out["summary"] and out["notes"]:
         out["summary"] = " ".join(out["notes"][:8])
     if not out["title"]:
@@ -231,10 +247,10 @@ def normalize(data):
             text = raw.get("point") or raw.get("insight") or raw.get("text") or raw.get("observation") or ""
             grounded = raw.get("grounded_in_text") or raw.get("evidence") or ""
             if text:
-                out["insights"].append(str(text).strip() +
+                out["insights"].append(_clean_item(text) +
                                        (f" — {str(grounded).strip()[:120]}" if grounded else ""))
         elif str(raw).strip():
-            out["insights"].append(str(raw).strip())
+            out["insights"].append(_clean_item(raw))
     out["insights"] = out["insights"][:6]
     out["detailed_notes"] = [str(d).strip() for d in _as_list(data.get("detailed_notes"))
                              if str(d).strip()][:40]
@@ -258,9 +274,9 @@ def normalize(data):
             "evidence": str(raw.get("evidence") or "").strip()[:300],
         })
     out["speaker_profiles"] = profiles[:12]
-    out["quotes"] = [str(d).strip() for d in _as_list(data.get("quotes")) if str(d).strip()][:3]
-    out["decisions"] = [str(d).strip() for d in _as_list(data.get("decisions")) if str(d).strip()]
-    out["open_questions"] = [str(d).strip() for d in _as_list(data.get("open_questions")) if str(d).strip()]
+    out["quotes"] = [_clean_item(d) for d in _as_list(data.get("quotes")) if str(d).strip()][:3]
+    out["decisions"] = [_clean_item(d) for d in _as_list(data.get("decisions")) if str(d).strip()]
+    out["open_questions"] = [_clean_item(d) for d in _as_list(data.get("open_questions")) if str(d).strip()]
     topics = []
     for t in _as_list(data.get("topics")):
         t = str(t).strip()
