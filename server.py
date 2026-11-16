@@ -272,7 +272,7 @@ def page_home():
                         f"<span class='sp'></span><span>{esc(m['created'][:10])}</span>")
             else:
                 inner = f"<p>{esc(plain(m['summary'])[:230])}</p>"
-                bits = [f"<span class='statusdot ok'></span><span>done</span>"]
+                bits = ["<span class='statusdot ok'></span><span>done</span>"]
                 if m["duration"]:
                     bits.append(f"<span class='sp'></span><span>{fmt_minutes(m['duration'])}</span>")
                 if avs:
