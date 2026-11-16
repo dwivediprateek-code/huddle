@@ -313,6 +313,38 @@ class Watcher:
                 store.set_status(meeting_id, "error", "", str(exc))
                 store.log_event(meeting_id, f"Re-summary failed: {exc}")
 
+    def rewrite_brief(self, meeting_id):
+        """Re-write only the narrative summary from the stored structured record."""
+        m = store.one("select * from meetings where id=?", (meeting_id,))
+        if not m:
+            return
+        with self.lock:
+            data = {
+                "title": m["title"], "headline": m["headline"],
+                "insights": json.loads(m["insights"]) if m["insights"] else [],
+                "decisions": json.loads(m["decisions"]) if m["decisions"] else [],
+                "detailed_notes": json.loads(m["detailed_notes"]) if m["detailed_notes"] else [],
+            }
+            if not (data["detailed_notes"] or data["headline"]):
+                store.log_event(meeting_id, "Rewrite brief skipped: no notes to work from")
+                return
+            store.set_status(meeting_id, "working", "Writing the brief")
+            store.log_event(meeting_id, "Rewriting the brief from the saved notes")
+            try:
+                brief = summarize.write_brief(data, self.llm_model, store.get_setting("style", "general"))
+                if len(brief) > len(m["summary"] or ""):
+                    store.run("update meetings set summary=?, status='done', detail='' where id=?",
+                              (brief, meeting_id))
+                    store.fts_update(meeting_id, m["title"], brief, m["transcript_text"])
+                    self.rewrite_markdown(meeting_id)
+                    store.log_event(meeting_id, f"Brief rewritten ({len(brief)} chars)")
+                else:
+                    store.set_status(meeting_id, "done")
+                    store.log_event(meeting_id, "Brief rewrite produced nothing longer; kept the old one")
+            except Exception as exc:  # noqa: BLE001
+                store.set_status(meeting_id, "done")
+                store.log_event(meeting_id, f"Brief rewrite failed: {exc}")
+
     def write_markdown(self, meeting_id, result):
         import textwrap
 

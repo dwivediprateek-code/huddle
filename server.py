@@ -722,7 +722,8 @@ def page_meeting(mid):
 <div class="pagehead">
 <h1>{esc(m["title"]) or esc(m["source_name"])} <button class="iconbtn" id="titlebtn" title="Rename this meeting">✎</button></h1>
 <div class="actions">
-<form method="post" action="/meeting/{mid}/resummarize"><button class="btn" title="Re-run only the summary from the saved transcript">Re-summarize</button></form>
+<form method="post" action="/meeting/{mid}/rebrief"><button class="btn" title="Rewrite just the long brief from the saved notes (fast)">Rewrite brief</button></form>
+<form method="post" action="/meeting/{mid}/resummarize"><button class="btn" title="Re-run the whole summary from the saved transcript">Re-summarize</button></form>
 <form method="post" action="/meeting/{mid}/rerun"><button class="btn">Rerun</button></form>
 <form method="post" action="/meeting/{mid}/delete" onsubmit="return confirm('Delete this meeting?')"><button class="btn danger">Delete</button></form>
 </div></div>
@@ -1629,6 +1630,10 @@ class Handler(BaseHTTPRequestHandler):
                 if parts[2] == "rerun":
                     threading.Thread(target=WATCHER.reprocess, args=(mid,),
                                      name="huddle-rerun", daemon=True).start()
+                    return self._redirect(f"/meeting/{mid}")
+                if parts[2] == "rebrief":
+                    threading.Thread(target=WATCHER.rewrite_brief, args=(mid,),
+                                     name="huddle-rebrief", daemon=True).start()
                     return self._redirect(f"/meeting/{mid}")
                 if parts[2] == "resummarize":
                     threading.Thread(target=WATCHER.resummarize, args=(mid,),

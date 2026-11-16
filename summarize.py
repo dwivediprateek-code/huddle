@@ -118,13 +118,15 @@ Observations: {'; '.join(str(i) for i in insights[:10])}
     if style_line:
         prompt += "\nContext for tone: " + style_line
     try:
-        text = _chat(model, prompt, json_mode=False, num_predict=2200)
+        # The writer does not need hidden reasoning; leaving it on eats the
+        # token budget and truncates the brief.
+        text = _chat(model, prompt, json_mode=False, num_predict=2000, think=False)
         text = (text or "").strip()
         if len(text) < 2500:  # ask once more for the full length
             text2 = _chat(
                 model,
                 prompt + "\nExpand this draft to the full 500-700 words, keeping the same facts:\n" + text,
-                json_mode=False, num_predict=2200).strip()
+                json_mode=False, num_predict=2000, think=False).strip()
             if len(text2) > len(text):
                 text = text2
         return text
