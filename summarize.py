@@ -27,6 +27,21 @@ Transcript part:
 {body}"""
 
 
+
+PROMPT_LITE = """You are an expert meeting analyst. Read this part of a transcript and answer in JSON only, no markdown fences, with these keys:
+title: a specific working title (6 words or fewer), or null
+headline: one sentence with the most important point, or null
+summary: 2-3 sentences
+notes: up to 10 short factual notes with names, numbers and outcomes
+decisions: list of strings
+action_items: list of objects with keys "task", "owner", "due"
+open_questions: list of strings
+topics: up to 6 short tags
+Known people (use these exact spellings): {people}
+Transcript part:
+{body}"""
+
+
 def _chat(model, prompt, json_mode=True, num_predict=None, think=None):
     body = {
         "model": model, "prompt": prompt, "stream": False,
@@ -286,9 +301,14 @@ def summarize(transcript, model, known_people=None, style=""):
         if style_line:
             prompt += "\nContext: " + style_line
         data = None
-        for attempt in (1, 2):  # one retry, then skip this chunk and keep going
+        for attempt in (1, 2, 3):
             try:
-                data = _parse(_chat(model, prompt))
+                if attempt < 3:
+                    data = _parse(_chat(model, prompt))
+                else:
+                    # Leaner schema: fewer fields means far less chance of the
+                    # model truncating its own JSON.
+                    data = _parse(_chat(model, PROMPT_LITE.format(body=chunk, people=people_line)))
                 break
             except Exception as exc:
                 log.warning("chunk %d/%d attempt %d failed: %s", i + 1, len(chunks), attempt, exc)
