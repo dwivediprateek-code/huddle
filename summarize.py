@@ -245,6 +245,14 @@ def normalize(data):
     return out
 
 
+STYLE_LABELS = {
+    "general": "General meeting",
+    "interview": "Interview",
+    "one-on-one": "1:1",
+    "client-call": "Client call",
+    "standup": "Standup",
+}
+
 STYLES = {
     "general": "",
     "interview": "This is a job interview recording. Summarize the candidate's fit, strengths, concerns, and recommendation.",

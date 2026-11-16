@@ -141,6 +141,23 @@ def label_speakers(wav, segments, min_speakers=1, max_speakers=8):
         remap = {old: f"Speaker {i + 1}" for i, old in enumerate(labels)}
         for seg in segments:
             seg["speaker"] = remap.get(seg["speaker"], seg["speaker"])
+        # Clean up unattributed segments: inherit the nearest labelled neighbour
+        # (forward first, then backward for leading gaps).
+        prev = None
+        for seg in segments:
+            if seg["speaker"] in ("", "Speaker ?"):
+                if prev and (seg["start"] - prev["end"]) < 20:
+                    seg["speaker"] = prev["speaker"]
+            else:
+                prev = seg
+        nxt = None
+        for seg in reversed(segments):
+            if seg["speaker"] in ("", "Speaker ?"):
+                if nxt:
+                    seg["speaker"] = nxt["speaker"]
+            else:
+                nxt = seg
+        labels = sorted({seg["speaker"] for seg in segments if seg["speaker"].startswith("Speaker")})
         return segments, len(labels)
     except Exception as exc:  # noqa: BLE001 - diarization must never kill a meeting
         log.warning("diarization skipped: %s", exc)
