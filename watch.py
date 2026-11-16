@@ -480,11 +480,16 @@ class Watcher:
             return []
         return sorted(os.listdir(os.path.join(self.clips_dir, m["folder"])))
 
-    def ensure_meeting_voices(self, meeting_id):
-        """Compute voice fingerprints for an older meeting on demand."""
-        existing = store.one("select count(*) c from meeting_voices where meeting_id=?", (meeting_id,))
-        if existing and existing["c"]:
-            return
+    def ensure_meeting_voices(self, meeting_id, force=False):
+        """Compute voice fingerprints for a meeting's speakers.
+
+        Uses the labels currently in transcript_lines, so after a rename the
+        embeddings carry the real names. force=True recomputes even if present.
+        """
+        if not force:
+            existing = store.one("select count(*) c from meeting_voices where meeting_id=?", (meeting_id,))
+            if existing and existing["c"]:
+                return
         rows = store.all_rows(
             "select speaker, start, end from transcript_lines where meeting_id=?" , (meeting_id,))
         rows = [r for r in rows if r["speaker"]]
@@ -504,6 +509,7 @@ class Watcher:
             for spk_name, vec in emb.items():
                 if spk_name and not spk_name.startswith("Speaker"):
                     voices.save_profile(spk_name, vec)
+                    store.log_event(meeting_id, f"Voice profile saved for {spk_name}")
         shutil.rmtree(work, ignore_errors=True)
 
     def _to_errors(self, path, name, message):

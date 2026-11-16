@@ -17,6 +17,7 @@ from urllib.parse import urlparse, parse_qs, unquote
 import database as store
 import summarize
 import transcribe
+import voices
 from watch import Watcher
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
