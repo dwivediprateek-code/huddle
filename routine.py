@@ -126,7 +126,6 @@ def find_source(name):
         p = os.path.join(ROOT, d, name)
         if os.path.isfile(p):
             return p
-    inbox = os.path.expanduser("~/pCloudDrive/Huddle/Inbox")
     for d in (os.path.expanduser("~/pCloudDrive/Huddle/Errors"),
               os.path.expanduser("~/pCloudDrive/Huddle/Archive")):
         p = os.path.join(d, name)

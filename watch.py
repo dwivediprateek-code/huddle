@@ -6,7 +6,6 @@ import shutil
 import subprocess
 import threading
 import time
-import urllib.parse
 
 import database as store
 import summarize

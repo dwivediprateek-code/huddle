@@ -201,7 +201,6 @@ def fmt_minutes(seconds):
 def page_home():
     import datetime
     meetings = store.all_rows("select * from meetings order by id desc limit 24")
-    pending = [m for m in meetings if m["status"] in ("queued", "working")]
     inbox_names = []
     try:
         inbox_names = sorted(n for n in os.listdir(WATCHER.watch_dir)
@@ -253,7 +252,6 @@ def page_home():
             groups.append((day, []))
         groups[-1][1].append(m)
 
-    day_label = {"": "Today"}
     today = datetime.date.today().isoformat()
     yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
 
@@ -322,7 +320,9 @@ def page_home():
 
     lead = (f"{n_week} meeting{'s' if n_week != 1 else ''} this week · {fmt_minutes(talk)} captured · "
             f"{open_n} open action item{'s' if open_n != 1 else ''}"
-            + (f" ({overdue_n} overdue)" if overdue_n else ""))
+            f" ({overdue_n} overdue)" if overdue_n else
+            f"{n_week} meeting{'s' if n_week != 1 else ''} this week · {fmt_minutes(talk)} captured · "
+            f"{open_n} open action item{'s' if open_n != 1 else ''}")
     body = notice + f"""
 <div class="hero"><div>
 <h1>{greeting()}, Prateek</h1>

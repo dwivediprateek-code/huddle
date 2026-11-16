@@ -12,7 +12,6 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data.sqlite")
 PASS, FAIL = [], []
 
-import sqlite3
 db = sqlite3.connect(DB)
 
 
