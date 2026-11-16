@@ -86,8 +86,11 @@ def label_speakers(wav, segments, min_speakers=1, max_speakers=8):
     """
     try:
         from pyannote.audio import Pipeline
-        from huggingface_hub import whoami
-        whoami()  # fails fast with a clear error when HF_TOKEN is absent or wrong
+        try:
+            from huggingface_hub import whoami
+            whoami()  # friendly check; never fatal — models may be cached locally
+        except Exception as exc:  # noqa: BLE001
+            log.warning("hf token check skipped: %s", exc)
         tok = os.environ.get("HF_TOKEN")
         device = diarize_device()
         if device == "cpu":
@@ -114,7 +117,7 @@ def label_speakers(wav, segments, min_speakers=1, max_speakers=8):
                 pipeline.to(torch.device(device))
             except Exception:
                 pass
-            for attr, val in (("segmentation_batch_size", 32), ("embedding_batch_size", 32)):
+            for attr, val in (("segmentation_batch_size", int(os.environ.get("HUDDLE_DIARIZE_BATCH", "16"))), ("embedding_batch_size", int(os.environ.get("HUDDLE_DIARIZE_BATCH", "16")))):
                 try:
                     setattr(pipeline, attr, val)
                 except Exception:
