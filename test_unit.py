@@ -51,6 +51,13 @@ check("dict insight flattened", data["insights"][0].startswith("Risk one"))
 check("patterns string becomes list", data["speaker_profiles"][0]["patterns"] == ["asks questions"])
 check("no raw dicts remain", all(isinstance(i, str) for i in data["insights"]))
 
+# a string where a list was expected must not explode into characters
+str_data = summarize.normalize({"insights": "One insight only.", "decisions": "One decision.",
+                                "detailed_notes": "A single note."})
+check("string insights become one item", str_data["insights"] == ["One insight only."], str_data["insights"])
+check("string decisions become one item", str_data["decisions"] == ["One decision."])
+check("string notes become one item", str_data["detailed_notes"] == ["A single note."])
+
 # ---- naive merge never crashes on odd chunk output ----
 merged = summarize._merge_naive([
     {"notes": ["a point"], "action_items": ["string task"], "headline": "H"},

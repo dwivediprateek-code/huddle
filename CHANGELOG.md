@@ -14,6 +14,10 @@
 - **Media** — clip endpoint imported `unquote`; path traversal is rejected; `/meeting/<bad id>` returns 404 instead of 500.
 - **Data hygiene** — dict-shaped insights/notes normalised; empty summaries and notes regenerated.
 
+### Fixed (follow-up)
+
+- **Key insights formatting** — the list was showing the browser's default bullets on top of the custom icon, and a model response shaped as a string was rendered one character per line. The list now shares the decisions/questions layout, and string payloads are wrapped into a single item (existing damaged records repaired).
+
 ### Redesigned
 
 - New shell: icon rail with counts, page context, Ask shortcut, "local only" footer; pill nav on mobile.
