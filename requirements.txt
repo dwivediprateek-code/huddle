@@ -1,2 +1,5 @@
-faster-whisper>=1.1
-whisperx>=3.3
+# Huddle runtime dependencies.
+# torch/torchaudio are installed separately by setup.sh from the CPU wheel index
+# (the default PyPI build pulls ~4GB of CUDA libraries this app never uses).
+faster-whisper==1.2.1
+pyannote.audio==3.3.2

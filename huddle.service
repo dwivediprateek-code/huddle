@@ -3,8 +3,9 @@ Description=Huddle meeting transcriber
 After=network.target
 
 [Service]
-ExecStart=%h/prateekdwivedi/huddle/.venv/bin/python3 %h/prateekdwivedi/huddle/server.py
-WorkingDirectory=%h/prateekdwivedi/huddle
+# Adjust the path if the repo lives somewhere other than ~/huddle.
+WorkingDirectory=%h/huddle
+ExecStart=%h/huddle/.venv/bin/python3 %h/huddle/server.py
 Restart=on-failure
 RestartSec=3
 

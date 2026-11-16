@@ -9,7 +9,7 @@ import urllib.parse
 
 BASE = "http://localhost:8010"
 ROOT = os.path.dirname(os.path.abspath(__file__))
-DB = os.path.join("/home/prateekdwivedi/huddle", "data.sqlite")
+DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data.sqlite")
 PASS, FAIL = [], []
 
 
