@@ -5,6 +5,7 @@ After=network.target
 [Service]
 # Adjust the path if the repo lives somewhere other than ~/huddle.
 WorkingDirectory=%h/huddle
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/huddle/.venv/bin/python3 %h/huddle/server.py
 Restart=on-failure
 RestartSec=3
