@@ -48,6 +48,9 @@ create table if not exists meetings (
   detail text not null default '',
   error text not null default '',
   transcript_text text not null default '',
+  transcript_raw text not null default '',
+  polished_at text not null default '',
+  speaker_suggestions json not null default '[]',
   raw_llm text not null default '',
   archive text not null default ''
 );
@@ -122,6 +125,12 @@ def init():
         conn.execute("alter table meetings add column detailed_notes json not null default '[]'")
     if "speaker_profiles" not in cols:
         conn.execute("alter table meetings add column speaker_profiles json not null default '[]'")
+    if "transcript_raw" not in cols:
+        conn.execute("alter table meetings add column transcript_raw text not null default ''")
+    if "polished_at" not in cols:
+        conn.execute("alter table meetings add column polished_at text not null default ''")
+    if "speaker_suggestions" not in cols:
+        conn.execute("alter table meetings add column speaker_suggestions json not null default '[]'")
     conn.commit()
 
 

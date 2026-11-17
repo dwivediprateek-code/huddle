@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
 import database as store
+import polish
 import summarize
 import transcribe
 import voices
@@ -704,18 +705,73 @@ def page_meeting(mid):
 
     hint = ("<span class='chip'>Click ✂ on two lines to cut a clip</span>"
             if can_play and lines and m["status"] == "done" else "")
+    suggestions = json.loads(m["speaker_suggestions"]) if m["speaker_suggestions"] else []
+    suggest_html = ""
+    if suggestions:
+        chips = []
+        for sug in suggestions:
+            conf = sug.get("confidence", "medium")
+            chip_cls = "ok" if conf == "high" else ""
+            chips.append(
+                f"<div class='act'><span class='chip {chip_cls}'>{esc(conf)}</span>"
+                f"<span>{avatar(sug['name'])} <b>{esc(sug['name'])}</b> — heard as "
+                f"<span class='muted'>{esc(sug['speaker'])}</span>"
+                + (f" <span class='sub'>· {esc(sug['reason'])}</span>" if sug.get("reason") else "")
+                + f"</span><form method='post' action='/meeting/{mid}/apply-suggestion' style='margin-left:auto'>"
+                f"<input type='hidden' name='speaker' value='{esc(sug['speaker'])}'>"
+                f"<input type='hidden' name='name' value='{esc(sug['name'])}'>"
+                f"<button class='btn mini primary'>Apply</button></form></div>")
+        suggest_html = ("<div class='card'><h3>Likely speakers</h3>"
+                        "<p class='sub' style='margin:-4px 0 8px'>Inferred from how people address each other — "
+                        "apply to name them everywhere.</p>" + "".join(chips) + "</div>")
+
     legend = ""
     if lines:
         seen = []
         for l in lines:
             if l["speaker"] and l["speaker"] not in seen:
                 seen.append(l["speaker"])
-        legend = "".join(
+        suggestions = json.loads(m["speaker_suggestions"]) if m["speaker_suggestions"] else []
+    suggest_html = ""
+    if suggestions:
+        chips = []
+        for sug in suggestions:
+            conf = sug.get("confidence", "medium")
+            chip_cls = "ok" if conf == "high" else ""
+            chips.append(
+                f"<div class='act'><span class='chip {chip_cls}'>{esc(conf)}</span>"
+                f"<span>{avatar(sug['name'])} <b>{esc(sug['name'])}</b> — heard as "
+                f"<span class='muted'>{esc(sug['speaker'])}</span>"
+                + (f" <span class='sub'>· {esc(sug['reason'])}</span>" if sug.get("reason") else "")
+                + f"</span><form method='post' action='/meeting/{mid}/apply-suggestion' style='margin-left:auto'>"
+                f"<input type='hidden' name='speaker' value='{esc(sug['speaker'])}'>"
+                f"<input type='hidden' name='name' value='{esc(sug['name'])}'>"
+                f"<button class='btn mini primary'>Apply</button></form></div>")
+        suggest_html = ("<div class='card'><h3>Likely speakers</h3>"
+                        "<p class='sub' style='margin:-4px 0 8px'>Inferred from how people address each other — "
+                        "apply to name them everywhere.</p>" + "".join(chips) + "</div>")
+
+    legend = ""
+    if lines:
+        seen = []
+        for l in lines:
+            if l["speaker"] and l["speaker"] not in seen:
+                seen.append(l["speaker"])
+        legend_html = "".join(
             f"<button class='spk legend' data-speaker=\"{esc(sp)}\">{avatar(sp, 'sm')} {esc(sp)}</button>"
             for sp in seen[:6])
-        legend = f"<div class='tr-legend'>{legend}</div>"
+        legend = f"<div class='tr-legend'>{legend_html}</div>"
+    polish_btn = ""
+    if m["status"] == "done" and lines:
+        if m["transcript_raw"]:
+            polish_btn = (f"<form method='post' action='/meeting/{mid}/unpolish'>"
+                          f"<button class='btn mini' title='Restore the unpolished transcript'>Restore raw</button></form>")
+        else:
+            polish_btn = (f"<form method='post' action='/meeting/{mid}/polish'>"
+                          f"<button class='btn mini' title='Fix ASR errors with the language model'>Polish</button></form>")
+    polished = (" <span class='chip'>polished</span>" if m["polished_at"] else "")
     right = (f"<div class='{tr_class}' data-meeting='{mid}'>"
-             f"<div class='tr-head'>{right_head}</div>{legend}"
+             f"<div class='tr-head'>{right_head}{polish_btn}</div>{legend}"
              f"<div class='tr-body' id='tlines'>{transcript_html or '<p class=sub style=\"padding:12px\">Transcript not ready yet.</p>'}</div></div>")
 
     body = f"""
@@ -727,8 +783,9 @@ def page_meeting(mid):
 <form method="post" action="/meeting/{mid}/rerun"><button class="btn">Rerun</button></form>
 <form method="post" action="/meeting/{mid}/delete" onsubmit="return confirm('Delete this meeting?')"><button class="btn danger">Delete</button></form>
 </div></div>
-<div class="metabar">{meta_html} <span class="sep"></span> {status_chip(m)} {hint}</div>
+<div class="metabar">{meta_html} <span class="sep"></span> {status_chip(m)} {polished} {hint}</div>
 { f'<div class="row topics" style="margin:-4px 0 14px">{topics_html}</div>' if topics else '' }
+{suggest_html}
 {player}
 <div class="mgrid"><div class="col">{left}</div>{right}</div>"""
     return page_shell(body, nav="home", title=m["title"] or m["source_name"])
@@ -827,6 +884,15 @@ def page_settings():
 
 <div class="card"><h3>Voice recognition</h3>{voices_html}
 <p class="sub" style="margin:10px 0 0">Naming a speaker stores their voice fingerprint. Later meetings label them automatically when the match is confident.</p></div>
+
+<div class="card"><h3>Transcript polish</h3>
+<form method="post" action="/settings/polish"><div class="row">
+<input type="hidden" name="on" value="{0 if store.get_setting('auto_polish', '1') == '1' else 1}">
+<span class="chip {'ok' if store.get_setting('auto_polish', '1') == '1' else ''}">
+{'On' if store.get_setting('auto_polish', '1') == '1' else 'Off'}</span>
+<button class="btn">{'Turn off' if store.get_setting('auto_polish', '1') == '1' else 'Turn on'}</button>
+<span class="sub">After each meeting: fix ASR errors, then suggest names for unnamed speakers.</span>
+</div></form></div>
 
 <div class="card"><h3>Queue</h3>
 <form method="post" action="/settings/queue"><div class="row">
@@ -1618,6 +1684,8 @@ class Handler(BaseHTTPRequestHandler):
                         store.set_setting("speaker_max", str(hi))
                     except ValueError:
                         pass
+                elif parts[1] == "polish":
+                    store.set_setting("auto_polish", "1" if (form.get("on") or [""])[0] == "1" else "")
                 elif parts[1] == "queue":
                     paused = "1" if (form.get("paused") or [""])[0] == "1" else ""
                     store.set_setting("queue_paused", paused)
@@ -1635,6 +1703,42 @@ class Handler(BaseHTTPRequestHandler):
                 if parts[2] == "rerun":
                     threading.Thread(target=WATCHER.reprocess, args=(mid,),
                                      name="huddle-rerun", daemon=True).start()
+                    return self._redirect(f"/meeting/{mid}")
+                if parts[2] == "polish":
+                    def _polish(mid=mid):
+                        try:
+                            polish.polish(mid, WATCHER.llm_model)
+                            polish.suggest_speakers(mid, WATCHER.llm_model)
+                            WATCHER.rewrite_markdown(mid)
+                            store.log_event(mid, "Manual polish finished")
+                        except Exception as exc:  # noqa: BLE001
+                            store.log_event(mid, f"Manual polish failed: {exc}")
+                    threading.Thread(target=_polish, daemon=True).start()
+                    return self._redirect(f"/meeting/{mid}")
+                if parts[2] == "unpolish":
+                    polish.restore_raw(mid)
+                    WATCHER.rewrite_markdown(mid)
+                    store.log_event(mid, "Raw transcript restored")
+                    return self._redirect(f"/meeting/{mid}")
+                if parts[2] == "apply-suggestion":
+                    form = self._read_post()
+                    speaker = (form.get("speaker") or [""])[0]
+                    name = (form.get("name") or [""])[0].strip()
+                    if speaker and name:
+                        store.run("update transcript_lines set speaker=? where meeting_id=? and speaker=?",
+                                  (name, mid, speaker))
+                        store.run("update action_items set owner=? where meeting_id=? and lower(owner)=lower(?)",
+                                  (name, mid, speaker))
+                        emb = store.meeting_voice(mid, speaker)
+                        if emb:
+                            import voices as _voices
+                            _voices.save_profile(name, emb)
+                        sugs = json.loads(store.one("select speaker_suggestions from meetings where id=?", (mid,))["speaker_suggestions"] or "[]")
+                        sugs = [x for x in sugs if x.get("speaker") != speaker]
+                        store.run("update meetings set speaker_suggestions=? where id=?",
+                                  (json.dumps(sugs, ensure_ascii=False), mid))
+                        store.log_event(mid, f"Applied suggestion: {speaker} is {name}")
+                        WATCHER.rewrite_markdown(mid)
                     return self._redirect(f"/meeting/{mid}")
                 if parts[2] == "rebrief":
                     threading.Thread(target=WATCHER.rewrite_brief, args=(mid,),

@@ -8,6 +8,7 @@ import threading
 import time
 
 import database as store
+import polish
 import summarize
 import transcribe
 import voices
@@ -270,6 +271,30 @@ class Watcher:
         except Exception as exc:  # noqa: BLE001 - waveform is cosmetic
             log.warning("peaks failed: %s", exc)
         store.log_event(meeting_id, "Done")
+        self.postprocess(meeting_id)
+
+    def postprocess(self, meeting_id):
+        """Transcript polish + speaker-name suggestions (non-fatal)."""
+        if store.get_setting("auto_polish", "1") != "1":
+            return
+        try:
+            store.set_status(meeting_id, "working", "Polishing transcript")
+            changed, batches, err = polish.polish(meeting_id, self.llm_model)
+            if changed:
+                store.log_event(meeting_id, f"Polished {changed} transcript line(s) over {batches} batch(es)")
+            elif err:
+                store.log_event(meeting_id, f"Transcript polish skipped: {err}")
+            else:
+                store.log_event(meeting_id, "Transcript already clean")
+            sugg = polish.suggest_speakers(meeting_id, self.llm_model)
+            if sugg:
+                store.log_event(meeting_id,
+                                "Speaker suggestions: " + ", ".join(f"{s['speaker']} → {s['name']}" for s in sugg))
+        except Exception as exc:  # noqa: BLE001
+            store.log_event(meeting_id, f"Post-processing failed: {exc}")
+        finally:
+            store.set_status(meeting_id, "done")
+            self.rewrite_markdown(meeting_id)
 
     def folder_for(self, name):
         return self.slug(name)
