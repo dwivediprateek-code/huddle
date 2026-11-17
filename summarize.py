@@ -58,12 +58,12 @@ Transcript part:
 {body}"""
 
 
-def _opencode_chat(prompt):
+def _opencode_chat(prompt, variant=None):
     """One-shot generation through the local OpenCode server (subscription models)."""
-    payload = json.dumps({
-        "prompt": prompt,
-        "model": {"providerID": opencode_provider(), "id": opencode_model()},
-    })
+    model = {"providerID": opencode_provider(), "id": opencode_model()}
+    if variant:
+        model["variant"] = variant
+    payload = json.dumps({"prompt": prompt, "model": model})
     proc = subprocess.run(
         ["opencode", "api", "post", "/api/experimental/generate/text", "--data", payload],
         capture_output=True, text=True, timeout=900)
@@ -76,7 +76,13 @@ def _opencode_chat(prompt):
 def _chat(model, prompt, json_mode=True, num_predict=None, think=None):
     if llm_provider() == "opencode":
         try:
-            return _opencode_chat(prompt).strip()
+            if think is True:
+                variant = os.environ.get("HUDDLE_OPENCODE_REASONING_VARIANT", "high")
+            elif think is False:
+                variant = os.environ.get("HUDDLE_OPENCODE_FAST_VARIANT", "") or None
+            else:
+                variant = os.environ.get("HUDDLE_OPENCODE_VARIANT", "") or None
+            return _opencode_chat(prompt, variant).strip()
         except Exception as exc:  # noqa: BLE001
             if not llm_fallback():
                 raise
@@ -404,7 +410,7 @@ def answer(question, excerpts, model):
     prompt = ASK_PROMPT.format(question=question, body=body)
     # gemma4 spends tokens on hidden reasoning before answering; a tight cap
     # leaves the visible response empty (done_reason=length).
-    think = os.environ.get("HUDDLE_ASK_THINK", "0") == "1"
+    think = os.environ.get("HUDDLE_ASK_THINK", "1") == "1"
     text = _chat(model, prompt, json_mode=False, num_predict=350, think=think)
     if not (text or "").strip():
         text = _chat(model, ASK_PROMPT.format(question=question, body=body[:6000]),
