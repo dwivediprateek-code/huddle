@@ -1,0 +1,9 @@
+[Unit]
+Description=Huddle bugcheck (tests + self-healing repairs)
+After=huddle.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/huddle
+ExecStart=%h/huddle/.venv/bin/python3 %h/huddle/bugcheck.py
+TimeoutStartSec=1800
