@@ -68,14 +68,19 @@ def any_working():
     return row("select count(*) c from meetings where status='working'")["c"]
 
 
+STATE = os.path.join(ROOT, "logs", "rebuild-state.json")
+
+
 def main():
     os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
-    log("=== rebuild-all started ===")
+    start_id = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+    log(f"=== rebuild-all started (start id {start_id}) ===")
     set_setting("queue_paused", "1")
     log("inbox queue paused")
 
     meetings = [row("select id from meetings where id=?", (r["id"],))
-                for r in (db().execute("select id from meetings order by id").fetchall())]
+                for r in (db().execute("select id from meetings order by id").fetchall())
+                if r["id"] >= start_id]
     total = len(meetings)
     log(f"{total} meetings to rebuild")
 
@@ -116,6 +121,9 @@ def main():
         except Exception as exc:  # noqa: BLE001
             log(f"  resummarize failed: {exc}")
         time.sleep(2)
+
+        with open(STATE, "w") as f:
+            json.dump({"last_done": mid}, f)
 
     set_setting("queue_paused", "")
     log("inbox queue resumed")
