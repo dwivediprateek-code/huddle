@@ -66,8 +66,37 @@ Recordings process **one at a time**, in filename order; a file waits until the 
 | `HUDDLE_BIND` / `HUDDLE_PORT` | `0.0.0.0` / `8010` | Web app address. Use `127.0.0.1` for this computer only |
 | `HUDDLE_WHISPER_MODEL` | `small` | `base` for speed, `large-v3` for accuracy |
 | `HUDDLE_LLM` | `gemma4:12b` | Ollama model for summaries |
+| `HUDDLE_LLM_PROVIDER` | `ollama` | `ollama` (local) or `opencode` (OpenCode Go subscription) |
+| `HUDDLE_OPENCODE_PROVIDER` | `opencode-go` | Provider id inside OpenCode |
+| `HUDDLE_OPENCODE_MODEL` | `deepseek-v4.1-flash` | Model id inside that provider |
+| `HUDDLE_LLM_FALLBACK` | `1` | Fall back to Ollama when an OpenCode call fails |
 | `HF_TOKEN` | — | Enables speaker labels and voice recognition |
 | `HUDDLE_DIARIZE_DEVICE` | `cpu` | Leave on cpu; ROCm on integrated GPUs is unsupported and can hang |
+
+## Using OpenCode Go models
+
+Huddle can run its summaries through the models in your OpenCode Go subscription instead of Ollama. It calls the local OpenCode server's one-shot text endpoint (`/api/experimental/generate/text` through `opencode api`), so no API key or extra client is needed.
+
+```bash
+# list the models your subscription exposes
+opencode api get /api/model | python3 -c "import json,sys; \
+  [print(m['modelID']) for m in json.load(sys.stdin)['data'] if m['providerID']=='opencode-go']"
+```
+
+Then in `.env`:
+
+```ini
+HUDDLE_LLM_PROVIDER=opencode
+HUDDLE_OPENCODE_PROVIDER=opencode-go
+HUDDLE_OPENCODE_MODEL=deepseek-v4.1-flash
+HUDDLE_LLM_FALLBACK=1
+```
+
+Restart the service (`systemctl --user restart huddle`). Settings shows the active provider on the System card.
+
+**Privacy changes with this setting.** With `ollama`, transcripts never leave this computer. With `opencode`, the transcript text of each chunk is sent to the model provider. Use it only for meetings you are comfortable sending there; `HUDDLE_LLM_FALLBACK=1` keeps things working if the provider is unavailable.
+
+The text endpoint is marked *experimental* in OpenCode 2.3. If a future OpenCode release changes it, Huddle logs a warning and falls back to Ollama rather than failing the meeting.
 
 ## Access from your phone
 

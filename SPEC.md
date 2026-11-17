@@ -78,6 +78,7 @@ A `.env` file in this folder. Optional keys with defaults:
 - `HUDDLE_PORT` — default `8010`, listens on `127.0.0.1` only.
 - `HUDDLE_WHISPER_MODEL` — default `small`. `base` for speed, `large-v3` for accuracy.
 - `HUDDLE_LLM` — default `gemma4:12b`.
+- `HUDDLE_LLM_PROVIDER` — `ollama` (default) or `opencode` for the OpenCode Go subscription; `HUDDLE_OPENCODE_PROVIDER`/`HUDDLE_OPENCODE_MODEL` pick the model, and `HUDDLE_LLM_FALLBACK=1` keeps Ollama as a fallback. With `opencode`, transcript chunks leave the machine for summarisation.
 - `HF_TOKEN` — free HuggingFace token; enables speaker labels. Missing token means plain transcript, not an error.
 - `HUDDLE_AUTH` — off by default, same posture as Personal Poster.
 

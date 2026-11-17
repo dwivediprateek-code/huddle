@@ -9,10 +9,21 @@ import urllib.request
 log = logging.getLogger("huddle")
 
 OLLAMA_URL = os.environ.get("HUDDLE_OLLAMA_URL", "http://127.0.0.1:11434")
-LLM_PROVIDER = os.environ.get("HUDDLE_LLM_PROVIDER", "ollama").lower()
-OPENCODE_PROVIDER = os.environ.get("HUDDLE_OPENCODE_PROVIDER", "opencode-go")
-OPENCODE_MODEL = os.environ.get("HUDDLE_OPENCODE_MODEL", "deepseek-v4.1-flash")
-LLM_FALLBACK = os.environ.get("HUDDLE_LLM_FALLBACK", "1") == "1"
+def llm_provider():
+    """Read lazily: server.py loads .env after importing this module."""
+    return os.environ.get("HUDDLE_LLM_PROVIDER", "ollama").lower()
+
+
+def opencode_provider():
+    return os.environ.get("HUDDLE_OPENCODE_PROVIDER", "opencode-go")
+
+
+def opencode_model():
+    return os.environ.get("HUDDLE_OPENCODE_MODEL", "deepseek-v4.1-flash")
+
+
+def llm_fallback():
+    return os.environ.get("HUDDLE_LLM_FALLBACK", "1") == "1"
 CHUNK_CHARS = int(os.environ.get("HUDDLE_CHUNK_CHARS", "9000"))  # fewer, larger calls
 
 PROMPT = """You are an expert meeting analyst building a permanent record for someone who was not there. Read this part of a transcript and answer in JSON only, no markdown fences, with these keys:
@@ -51,7 +62,7 @@ def _opencode_chat(prompt):
     """One-shot generation through the local OpenCode server (subscription models)."""
     payload = json.dumps({
         "prompt": prompt,
-        "model": {"providerID": OPENCODE_PROVIDER, "id": OPENCODE_MODEL},
+        "model": {"providerID": opencode_provider(), "id": opencode_model()},
     })
     proc = subprocess.run(
         ["opencode", "api", "post", "/api/experimental/generate/text", "--data", payload],
@@ -63,11 +74,11 @@ def _opencode_chat(prompt):
 
 
 def _chat(model, prompt, json_mode=True, num_predict=None, think=None):
-    if LLM_PROVIDER == "opencode":
+    if llm_provider() == "opencode":
         try:
             return _opencode_chat(prompt).strip()
         except Exception as exc:  # noqa: BLE001
-            if not LLM_FALLBACK:
+            if not llm_fallback():
                 raise
             log.warning("opencode provider failed, falling back to Ollama: %s", exc)
     body = {

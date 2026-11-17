@@ -748,9 +748,9 @@ def page_settings():
         ("Whisper model", f"{esc(WATCHER.whisper_model)} (faster-whisper, CPU)"),
         ("Summary model", f"{esc(WATCHER.llm_model)} via Ollama — "
          f"{'reachable' if summarize.ollama_ok(WATCHER.llm_model) else '<b>not reachable</b>'}"),
-        ("Model provider", f"<b>{esc(summarize.LLM_PROVIDER)}</b>"
-         + (f" · {esc(summarize.OPENCODE_PROVIDER)}/{esc(summarize.OPENCODE_MODEL)}"
-            if summarize.LLM_PROVIDER == "opencode" else " · local, nothing leaves this machine")),
+        ("Model provider", f"<b>{esc(summarize.llm_provider())}</b>"
+         + (f" · {esc(summarize.opencode_provider())}/{esc(summarize.opencode_model())}"
+            if summarize.llm_provider() == "opencode" else " · local, nothing leaves this machine")),
         ("Speaker labels", "on — HF_TOKEN is set" if os.environ.get("HF_TOKEN")
          else "off — set HF_TOKEN in .env"),
         ("Diarization", f"{esc(transcribe.diarize_device())} · {esc(os.environ.get('HUDDLE_TORCH_THREADS', '8'))} threads"),

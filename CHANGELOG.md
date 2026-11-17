@@ -33,6 +33,10 @@
 - **Rewrite brief** — regenerates the 500–700 word summary from the stored notes in ~2 minutes, without re-transcribing or re-diarizing.
 - `test_unit.py` — 22 fast checks for owner matching, payload normalisation, merge fallbacks, and waveform peaks.
 
+### Model providers
+
+- Summaries can now run on **OpenCode Go** subscription models through the local OpenCode server (`HUDDLE_LLM_PROVIDER=opencode`), with configurable provider/model and automatic Ollama fallback. Local Ollama remains the default because it keeps transcripts on the machine.
+
 ### Tested
 
 - `python3 test_ui.py` — 54 checks (pages, player, transcript, clips, renames, settings).
