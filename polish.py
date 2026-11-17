@@ -13,8 +13,8 @@ import transcribe
 
 log = logging.getLogger("huddle")
 
-BATCH_LINES = 60
-MAX_BATCHES = int(__import__("os").environ.get("HUDDLE_POLISH_BATCHES", "10"))
+BATCH_LINES = 80
+MAX_BATCHES = int(__import__("os").environ.get("HUDDLE_POLISH_BATCHES", "6"))
 
 POLISH_PROMPT = """You fix speech-to-text errors in a meeting transcript. The lines below are numbered.
 Return JSON only: {{"corrections": {{"<line number>": "<corrected text>"}}}}
@@ -88,12 +88,12 @@ def polish(meeting_id, model):
             store.run("update transcript_lines set text=? where id=?", (fixed, batch[idx]["id"]))
             batch[idx]["text"] = fixed
             changed += 1
+    fresh = _lines(meeting_id)
+    text = _rebuild_text(fresh)
+    store.run("update meetings set transcript_text=?, polished_at=datetime('now','localtime') where id=?",
+              (text, meeting_id))
     if changed:
-        # Reload so the rebuilt text reflects every correction.
-        fresh = _lines(meeting_id)
-        store.run("update meetings set transcript_text=?, polished_at=datetime('now','localtime') where id=?",
-                  (_rebuild_text(fresh), meeting_id))
-        store.fts_update(meeting_id, m["title"], m["summary"], _rebuild_text(fresh))
+        store.fts_update(meeting_id, m["title"], m["summary"], text)
     return changed, batches, ""
 
 
