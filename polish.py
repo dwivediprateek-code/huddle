@@ -1,6 +1,6 @@
 """Post-processing: transcript polishing and speaker-name suggestions.
 
-Both run through the configured model provider (OpenCode Go or Ollama) and are
+Both run through the OpenCode Go model configured in .env and are
 strictly additive: the raw transcript is preserved and can be restored.
 """
 import json
@@ -48,7 +48,7 @@ def _rebuild_text(lines):
         [{"start": l["start"], "end": l["end"], "speaker": l["speaker"], "text": l["text"]} for l in lines])
 
 
-def polish(meeting_id, model):
+def polish(meeting_id):
     """Fix ASR errors in place. Returns (changed_lines, batches, error)."""
     m = store.one("select * from meetings where id=?", (meeting_id,))
     if not m or not m["transcript_text"]:
@@ -68,7 +68,7 @@ def polish(meeting_id, model):
             for i, l in enumerate(batch))
         prompt = POLISH_PROMPT.format(people=people, vocab=vocab or "none", lines=numbered)
         try:
-            data = summarize._parse(summarize._chat(model, prompt))
+            data = summarize._parse(summarize._chat(prompt))
             corrections = data.get("corrections") or {}
         except Exception as exc:  # noqa: BLE001
             log.warning("polish batch %d failed: %s", batches + 1, exc)
@@ -97,7 +97,7 @@ def polish(meeting_id, model):
     return changed, batches, ""
 
 
-def suggest_speakers(meeting_id, model):
+def suggest_speakers(meeting_id):
     """Propose real names for generic speaker labels. Returns the suggestion list."""
     m = store.one("select * from meetings where id=?", (meeting_id,))
     if not m or not m["transcript_text"]:
@@ -111,7 +111,7 @@ def suggest_speakers(meeting_id, model):
     prompt = SUGGEST_PROMPT.format(people=", ".join(store.known_people()) or "none",
                                    labels=", ".join(labels), body=body)
     try:
-        data = summarize._parse(summarize._chat(model, prompt))
+        data = summarize._parse(summarize._chat(prompt))
     except Exception as exc:  # noqa: BLE001
         log.warning("speaker suggestions failed: %s", exc)
         return []
@@ -153,4 +153,6 @@ def restore_raw(meeting_id):
         store.run("insert into transcript_lines (meeting_id, position, start, end, speaker, text)"
                   " values (?,?,?,?,?,?)",
                   (meeting_id, i, l["start"], l["end"], l["speaker"], l["text"]))
+    m = store.one("select title, summary from meetings where id=?", (meeting_id,)) or {}
+    store.fts_update(meeting_id, m.get("title") or "", m.get("summary") or "", raw)
     return True

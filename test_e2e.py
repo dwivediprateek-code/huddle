@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,6 +16,12 @@ INBOX = os.path.expanduser("~/pCloudDrive/Huddle/Inbox")
 MEETINGS = os.path.expanduser("~/pCloudDrive/Huddle/Meetings")
 ARCHIVE = os.path.expanduser("~/pCloudDrive/Huddle/Archive")
 PASS, FAIL, WARN = [], [], []
+COOKIE = ""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def check(name, cond, detail=""):
@@ -28,20 +35,37 @@ def warn(name, detail=""):
 
 
 def get(path, timeout=180, headers=None):
-    req = urllib.request.Request(BASE + path, headers=headers or {})
+    hdrs = dict(headers or {})
+    if COOKIE and "Cookie" not in hdrs:
+        hdrs["Cookie"] = COOKIE
+    req = urllib.request.Request(BASE + path, headers=hdrs)
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.status, r.read().decode("utf-8", "replace"), dict(r.headers)
+        return r.status, r.read().decode("utf-8", "replace"), r.headers
 
 
 def post(path, form=None, timeout=60):
     data = urllib.parse.urlencode(form or {}).encode()
-    req = urllib.request.Request(BASE + path, data=data,
-                                 headers={"Content-Type": "application/x-www-form-urlencoded"})
+    hdrs = {"Content-Type": "application/x-www-form-urlencoded"}
+    if COOKIE:
+        hdrs["Cookie"] = COOKIE
+    req = urllib.request.Request(BASE + path, data=data, headers=hdrs)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, ""
+
+
+def sign_in(email, password):
+    data = urllib.parse.urlencode({"email": email, "password": password}).encode()
+    req = urllib.request.Request(BASE + "/login", data=data,
+                                 headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=30) as r:
+            setc = r.headers.get("Set-Cookie") or ""
+    except urllib.error.HTTPError as e:
+        setc = e.headers.get("Set-Cookie") or ""
+    return setc.split(";", 1)[0] if "huddle=" in setc else ""
 
 
 db = sqlite3.connect(DB)
@@ -51,6 +75,10 @@ one = lambda q, a=(): (rows(q, a) or [None])[0]
 
 # ---------- A. Pipeline data quality ----------
 meetings = rows("select * from meetings order by id")
+if meetings and "user_id" in meetings[0]:
+    owner = one("select id from users where lower(email)=lower(?)", ("dwivedi.prateek@gmail.com",))
+    if owner:
+        meetings = [m for m in meetings if m["user_id"] == owner["id"]]
 check("all meetings processed", len(meetings) >= 8, f"{len(meetings)} rows")
 check("no meeting left working/queued", not [m for m in meetings if m["status"] in ("working", "queued")])
 
@@ -73,9 +101,15 @@ for m in meetings:
     if m["speakers"] == 0:
         warn(f"{tag}: no speakers labelled", "diarization produced no clusters")
     check(f"{tag}: markdown folder", os.path.isdir(os.path.join(MEETINGS, m["folder"])))
-    for fn in ("summary.md", "actions.md", "transcript.md"):
+    files = sorted(os.listdir(os.path.join(MEETINGS, m["folder"])))
+    for fn in ("summary.md", "actions.md"):
         p = os.path.join(MEETINGS, m["folder"], fn)
         check(f"{tag}: {fn}", os.path.isfile(p) and os.path.getsize(p) > 20)
+    # transcript.md is the canonical name; a hand-renamed "*transcript*.md" is fine
+    trans = [f for f in files if f == "transcript.md" or "transcript" in f.lower()]
+    check(f"{tag}: transcript markdown",
+          bool(trans) and any(os.path.getsize(os.path.join(MEETINGS, m["folder"], f)) > 20 for f in trans),
+          str(files))
 
 # orphan "Speaker ?" labels are a quality bug
 orphans = one("select count(*) c from transcript_lines where speaker='Speaker ?'")["c"]
@@ -94,11 +128,17 @@ check("every profile has embedding data", all(
     for p in profiles))
 
 # ---------- B. Pages ----------
+st, signed_out, _ = get("/")
+library_title = one("select title from meetings where id=1")["title"]
+check("signed-out home asks for a login", "Sign in" in signed_out)
+check("signed-out home hides the library", library_title not in signed_out)
+COOKIE = sign_in("dwivedi.prateek@gmail.com", "default")
+check("owner signs in", COOKIE.startswith("huddle="))
 st, home, _ = get("/")
 check("home 200", st == 200)
 check("home lists latest meeting", "meeting with matt" in home or "Matt" in home)
-check("home shows meeting cards", home.count("class='mcard'") >= 2)
-check("home has stat tiles", "Meetings this week" in home and "Open action items" in home)
+check("home shows meeting cards", home.count('class="li"') >= 2)
+check("home has a one-line digest", "this week." in home and ("waiting for you" in home))
 
 st, tasks, _ = get("/tasks")
 check("tasks 200", st == 200)
@@ -107,7 +147,7 @@ for mid in [m["id"] for m in meetings]:
     st, page, _ = get(f"/meeting/{mid}")
     check(f"meeting {mid} page 200", st == 200)
     check(f"meeting {mid}: player", "id='player'" in page)
-    check(f"meeting {mid}: waveform", page.count("<i style='height:") >= 100)
+    check(f"meeting {mid}: waveform", len(re.findall(r"<i class='(?:sp\d|quiet)' style='height:", page)) >= 100)
     check(f"meeting {mid}: transcript rows", page.count("class='trow'") > 50)
     check(f"meeting {mid}: no raw JSON in insights",
           "&#x27;point&#x27;" not in page and "{'point'" not in page)
@@ -125,7 +165,7 @@ check("palette json", hdr.get("Content-Type", "").startswith("application/json")
 check("palette returns meetings", len(json.loads(pal)["meetings"]) > 0)
 
 # ---------- C. Media & clips ----------
-req = urllib.request.Request(BASE + "/recording/1", headers={"Range": "bytes=100-199"})
+req = urllib.request.Request(BASE + "/recording/1", headers={"Range": "bytes=100-199", "Cookie": COOKIE})
 with urllib.request.urlopen(req, timeout=20) as r:
     check("recording range", r.status == 206 and len(r.read()) == 100)
 
@@ -159,11 +199,22 @@ spk = one("select distinct speaker from transcript_lines where meeting_id=1 and 
 post("/meeting/1/rename", {"speaker": spk, "name": "TempName"})
 check("speaker rename works", one("select count(*) c from transcript_lines where speaker='TempName'")["c"] > 0)
 post("/meeting/1/rename", {"speaker": "TempName", "name": spk})
+time.sleep(2)
+db.execute("delete from voices where lower(name) in ('testname', 'tempname')")
+db.execute("delete from events where text like '%TestName%' or text like '%TempName%'")
+db.commit()
 
+original_title = one("select title from meetings where id=1")["title"]
 post("/meeting/1/title", {"title": "Temp Title"})
 check("title rename works", one("select title from meetings where id=1")["title"] == "Temp Title")
-post("/meeting/1/title", {"title": one("select headline from meetings where id=2")["headline"][:40] or "Innovation Center Role Interview"})
+post("/meeting/1/title", {"title": original_title})
+check("title rename restores", one("select title from meetings where id=1")["title"] == original_title)
 
+saved = {}
+for key in ("topics", "vocabulary", "style"):
+    row = one("select value from settings where key=? and user_id=(select id from users where email=?)",
+              (key, "dwivedi.prateek@gmail.com"))
+    saved[key] = row["value"] if row else ""
 for key, form, dbkey in (("topics", {"topics": "alpha, beta"}, "topics"),
                          ("vocab", {"vocab": "Huddle"}, "vocabulary"),
                          ("style", {"style": "interview"}, "style"),
@@ -172,9 +223,9 @@ for key, form, dbkey in (("topics", {"topics": "alpha, beta"}, "topics"),
     post(f"/settings/{key}", form)
     got = one("select value from settings where key=?", (dbkey,))
     check(f"setting '{key}' persists", got is not None, dbkey)
-post("/settings/topics", {"topics": ""})
-post("/settings/vocab", {"vocab": ""})
-post("/settings/style", {"style": "general"})
+post("/settings/topics", {"topics": saved["topics"]})
+post("/settings/vocab", {"vocab": saved["vocabulary"]})
+post("/settings/style", {"style": saved["style"] or "general"})
 
 st, _ = post("/digest")
 digests = [f for f in os.listdir(os.path.expanduser("~/pCloudDrive/Huddle")) if f.startswith("digest-")]
@@ -193,7 +244,7 @@ check("no mixed-quote attributes", not re.search(r"class='[^'<>]*\"", home))
 # ---------- F. Ask (slow) ----------
 try:
     st, ask, _ = get("/ask?q=What%20was%20discussed%20about%20the%20SOW", timeout=300)
-    m = re.search(r"bubble a'>(.*?)<div class='cites'>", ask, re.S)
+    m = re.search(r"<div class='card ans'>(.*?)<div class='srcs'>", ask, re.S)
     body = re.sub(r"<[^>]+>", "", m.group(1)).strip() if m else ""
     check("ask returns an answer", len(body) > 30 and "empty answer" not in body, body[:80])
 except Exception as exc:
@@ -208,6 +259,10 @@ for bad in ("/meeting/99999", "/recording/99999", "/meeting/abc"):
         check(f"{bad} handled gracefully", e.code in (400, 404))
     except Exception:
         check(f"{bad} handled gracefully", False, "connection error")
+
+time.sleep(2)
+db.execute("delete from voices where lower(name) in ('testname', 'tempname')")
+db.commit()
 
 print(f"\n=== {len(PASS)} passed, {len(FAIL)} failed, {len(WARN)} warnings ===")
 if FAIL:

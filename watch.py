@@ -21,8 +21,72 @@ IGNORE_SUFFIX = (".part", ".partial", ".tmp", "~", ".crdownload", ".partialfile"
 IGNORE_PREFIX = (".", "._")
 
 
+def digest_markdown(today, meetings, actions):
+    """A week in a few pages: one line per meeting, this week's tasks, then counts.
+
+    `meetings` are the meetings recorded this week. `actions` are every open item.
+    Decisions stay as one line each. Full briefs stay on the meeting page.
+    """
+    out = [f"# Huddle digest — week of {today}\n"]
+    out.append(f"## Meetings this week ({len(meetings)})\n")
+    if not meetings:
+        out.append("No meetings were processed this week.\n")
+    recent_ids = set()
+    for m in meetings:
+        recent_ids.add(m.get("id"))
+        title = m.get("title") or m.get("source_name") or "Meeting"
+        when = (m.get("created") or "")[:16]
+        line = (m.get("headline") or "").strip()
+        if not line:
+            line = (m.get("summary") or "").strip().split("\n", 1)[0]
+        line = summarize.clip_words(line, 220)
+        folder = m.get("folder") or ""
+        link = f" — [notes](Meetings/{folder}/summary.md)" if folder else ""
+        out.append(f"- **{title}** ({when}) — {line}{link}")
+    open_items = [a for a in actions if not a.get("done")]
+    recent = [a for a in open_items if a.get("meeting_id") in recent_ids]
+    older = [a for a in open_items if a.get("meeting_id") not in recent_ids]
+    out.append("\n## Open action items\n")
+    if not open_items:
+        out.append("(none)\n")
+    else:
+        counts = {}
+        for a in open_items:
+            counts[a.get("owner") or "(no owner)"] = counts.get(a.get("owner") or "(no owner)", 0) + 1
+        tally = ", ".join(f"{name} {n}" for name, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+        out.append(f"{len(open_items)} open. By owner: {tally}.\n")
+        out.append("### From this week's meetings\n")
+        if not recent:
+            out.append("(none)\n")
+        by_owner = {}
+        for a in recent:
+            by_owner.setdefault(a.get("owner") or "(no owner)", []).append(a)
+        for owner in sorted(by_owner):
+            out.append(f"#### {owner}")
+            for a in by_owner[owner]:
+                when = f" *(due {a['due']})*" if a.get("due") else ""
+                title = a.get("title") or a.get("source_name") or "Meeting"
+                folder = a.get("folder") or ""
+                link = f"[{title}](Meetings/{folder}/summary.md)" if folder else title
+                out.append(f"- [ ] {a.get('task')}{when} — from {link}")
+        if older:
+            noun = "item" if len(older) == 1 else "items"
+            out.append(f"\n{len(older)} older open {noun} stay on the Tasks page.\n")
+    out.append("\n## Decisions this week\n")
+    n = 0
+    for m in meetings:
+        title = m.get("title") or m.get("source_name") or "Meeting"
+        for d in m.get("decisions") or []:
+            if str(d).strip():
+                out.append(f"- {d} — *{title}*")
+                n += 1
+    if not n:
+        out.append("(none)\n")
+    return "\n".join(out) + "\n"
+
+
 class Watcher:
-    def __init__(self, watch_dir, out_dir, whisper_model, llm_model):
+    def __init__(self, watch_dir, out_dir, whisper_model):
         self.watch_dir = os.path.expanduser(watch_dir)
         self.out_dir = os.path.expanduser(out_dir)
         self.meetings_dir = os.path.join(self.out_dir, "Meetings")
@@ -31,14 +95,49 @@ class Watcher:
         self.clips_dir = os.path.join(self.out_dir, "Clips")
         self.work_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "media", "work")
         self.whisper_model = whisper_model
-        self.llm_model = llm_model
-        self.lock = threading.RLock()   # one job at a time: whisper, diarization and Ollama share the box
+        self.lock = threading.RLock()   # one job at a time: whisper, diarization and the model share the box
         self.thread = None
 
     def ensure_folders(self):
         for d in (self.watch_dir, self.meetings_dir, self.errors_dir, self.archive_dir,
                   self.clips_dir, self.work_dir):
             os.makedirs(d, exist_ok=True)
+
+    def dirs_for(self, user_id):
+        """Owner files stay in pCloud. Every other account writes under media/users/<id>/."""
+        owner = None
+        try:
+            owner = store.owner_id()
+        except Exception:
+            owner = None
+        if not user_id or user_id == owner:
+            return {"out": self.out_dir, "meetings": self.meetings_dir, "errors": self.errors_dir,
+                    "archive": self.archive_dir, "clips": self.clips_dir}
+        base = os.path.join(os.path.dirname(self.work_dir), "users", str(int(user_id)))
+        paths = {"out": base,
+                 "meetings": os.path.join(base, "Meetings"),
+                 "errors": os.path.join(base, "Errors"),
+                 "archive": os.path.join(base, "Archive"),
+                 "clips": os.path.join(base, "Clips")}
+        for path in paths.values():
+            os.makedirs(path, exist_ok=True)
+        return paths
+
+    def _paths(self, meeting_id):
+        row = store.one("select user_id from meetings where id=?", (meeting_id,))
+        return self.dirs_for((row or {}).get("user_id"))
+
+    def user_inbox(self, user_id):
+        """Where the upload form lands a file. Never the pCloud Inbox."""
+        path = os.path.join(os.path.dirname(self.work_dir), "users", str(int(user_id)), "Inbox")
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def _bind(self, meeting_id):
+        """Background threads do not inherit the request's account."""
+        row = store.one("select user_id from meetings where id=?", (meeting_id,))
+        user_id = (row or {}).get("user_id") or store.owner_id()
+        return store.CURRENT_USER.set(int(user_id))
 
     def start(self):
         self.ensure_folders()
@@ -77,7 +176,7 @@ class Watcher:
         return dest
 
     def write_digest(self, force=False):
-        """digest-<date>.md in the pCloud folder: open items, last week's meetings and decisions."""
+        """digest-<date>.md in the pCloud folder: a short week, not the full briefs."""
         import json as _json
         import datetime
         today = datetime.date.today()
@@ -85,36 +184,23 @@ class Watcher:
         if os.path.exists(path) and not force:
             return path
         week_ago = (today - datetime.timedelta(days=7)).strftime("%Y-%m-%d %H:%M")
-        meetings = store.all_rows(
-            "select * from meetings where status='done' and created >= ? order by id desc", (week_ago,))
-        actions = store.open_actions()
-        out = [f"# Huddle digest — week of {today.isoformat()}\n"]
-        out.append(f"## Meetings held ({len(meetings)})\n")
+        owner = store.owner_id()
+        token = store.CURRENT_USER.set(owner)
+        try:
+            meetings = store.all_rows(
+                "select * from meetings where status='done' and user_id=? and created >= ? order by id desc",
+                (owner, week_ago))
+            actions = store.open_actions(owner)
+        finally:
+            store.CURRENT_USER.reset(token)
         for m in meetings:
-            out.append(f"- **{m['title'] or m['source_name']}** ({m['created'][:16]}) — {(m['summary'] or '').strip()}")
-        out.append("\n## Open action items\n")
-        by_owner = {}
-        for a in actions:
-            if a["done"]:
-                continue
-            by_owner.setdefault(a["owner"] or "(no owner)", []).append(a)
-        if not by_owner:
-            out.append("(none)\n")
-        for owner in sorted(by_owner):
-            out.append(f"### {owner}")
-            for a in by_owner[owner]:
-                when = f" *(due {a['due']})*" if a["due"] else ""
-                out.append(f"- [ ] {a['task']}{when} — from [{a['title'] or a['source_name']}](Meetings/{a['folder']}/summary.md)")
-        out.append("\n## Decisions from last week\n")
-        n = 0
-        for m in meetings:
-            for d in _json.loads(m["decisions"]):
-                out.append(f"- {d} — *{m['title'] or m['source_name']}*")
-                n += 1
-        if not n:
-            out.append("(none)\n")
+            try:
+                m["decisions"] = _json.loads(m["decisions"] or "[]")
+            except (TypeError, ValueError):
+                m["decisions"] = []
+        text = digest_markdown(today.isoformat(), meetings, actions)
         with open(path, "w") as f:
-            f.write("\n".join(out) + "\n")
+            f.write(text)
         log.info("digest written: %s", path)
         return path
 
@@ -140,8 +226,20 @@ class Watcher:
     def ingest(self):
         if store.get_setting("queue_paused") == "1":
             return  # paused from Settings so manual re-runs can go first
+        self._ingest_dir(self.watch_dir, store.owner_id())
+        root = os.path.join(os.path.dirname(self.work_dir), "users")
+        if not os.path.isdir(root):
+            return
+        for name in sorted(os.listdir(root)):
+            if not name.isdigit():
+                continue
+            inbox = os.path.join(root, name, "Inbox")
+            if os.path.isdir(inbox):
+                self._ingest_dir(inbox, int(name))
+
+    def _ingest_dir(self, directory, user_id):
         try:
-            names = sorted(os.listdir(self.watch_dir))
+            names = sorted(os.listdir(directory))
         except OSError:
             return
         for name in names:
@@ -149,7 +247,7 @@ class Watcher:
                 continue
             if not transcribe.is_audio(name):
                 continue
-            path = os.path.join(self.watch_dir, name)
+            path = os.path.join(directory, name)
             if not os.path.isfile(path) or not self._stable(path):
                 continue
             # Belt and braces: never start while any meeting is still working.
@@ -165,31 +263,39 @@ class Watcher:
                 os.makedirs(staging, exist_ok=True)
                 claimed = os.path.join(staging, self.unique(staging, name))
                 shutil.move(path, claimed)
-                self.process(claimed)
+                self.process(claimed, user_id=user_id)
             finally:
                 self.lock.release()
 
     # ---- the pipeline ----
 
-    def process(self, path):
+    def process(self, path, user_id=None):
         name = os.path.basename(path)
-        log.info("processing %s", name)
-        meeting_id = store.create_meeting(folder=self.folder_for(name), source_name=name,
-                                          status="working", detail="Converting audio")
-        store.log_event(meeting_id, f"Picked up {name}")
+        user_id = int(user_id or store.owner_id())
+        token = store.CURRENT_USER.set(user_id)
         try:
-            self._run(meeting_id, path, name)
-        except Exception as exc:  # noqa: BLE001
-            log.exception("failed: %s", name)
-            store.set_status(meeting_id, "error", "", f"{type(exc).__name__}: {exc}")
-            store.log_event(meeting_id, f"Failed: {exc}")
-            self._to_errors(path, name, str(exc))
+            log.info("processing %s for user %s", name, user_id)
+            meeting_id = store.create_meeting(folder=self.folder_for(name), source_name=name,
+                                              status="working", detail="Converting audio", user_id=user_id)
+            store.log_event(meeting_id, f"Picked up {name}")
+            try:
+                self._run(meeting_id, path, name)
+            except Exception as exc:  # noqa: BLE001
+                log.exception("failed: %s", name)
+                store.set_status(meeting_id, "error", "", f"{type(exc).__name__}: {exc}")
+                store.log_event(meeting_id, f"Failed: {exc}")
+                self._to_errors(path, name, str(exc), user_id)
+        finally:
+            store.CURRENT_USER.reset(token)
 
     def _run(self, meeting_id, path, name):
         stem = self.slug(name)
         work = os.path.join(self.work_dir, f"{meeting_id}-{stem}")
         vocab = store.get_setting("vocabulary", "")
-        style = store.get_setting("style", "general")
+        style = self.meeting_style(meeting_id)
+        store.run(
+            "update meetings set summary_style=? where id=? and (summary_style is null or summary_style='')",
+            (style, meeting_id))
         if os.path.isfile(os.path.join(work, "audio.wav")):
             store.log_event(meeting_id, "Reusing the converted audio from the previous attempt")
             wav = os.path.join(work, "audio.wav")
@@ -243,9 +349,9 @@ class Watcher:
         store.run("update meetings set transcript_text=? where id=?", (text, meeting_id))
 
         store.set_status(meeting_id, "working", "Summarizing")
-        store.log_event(meeting_id, f"Asking {self.llm_model} for the summary")
-        result = summarize.summarize(text, self.llm_model, known_people=store.known_people(),
-                                     style=style)
+        store.log_event(meeting_id, f"Asking {summarize.opencode_model()} for the summary")
+        result = summarize.summarize(text, known_people=store.known_people(), style=style,
+                                    reader=self.reader_name())
         for item in result.get("action_items") or []:
             item["owner"] = store.canonical_owner(item.get("owner"))
         result.update(duration=duration, language=language, speaker_count=max(speaker_count, 0),
@@ -257,8 +363,10 @@ class Watcher:
         folder = self.meeting_folder(meeting_id, result.get("title") or stem)
         store.run("update meetings set folder=? where id=?", (folder, meeting_id))
         self.write_markdown(meeting_id, result)
-        if os.path.dirname(path) not in (self.archive_dir,):
-            path = shutil.move(path, os.path.join(self.archive_dir, self.unique(self.archive_dir, name)))
+        archive = self._paths(meeting_id)["archive"]
+        os.makedirs(archive, exist_ok=True)
+        if os.path.dirname(os.path.abspath(path)) != os.path.abspath(archive):
+            path = shutil.move(path, self.unique(archive, name))
         store.run("update meetings set archive=? where id=?",
                   (os.path.basename(path), meeting_id))
         shutil.rmtree(work, ignore_errors=True)
@@ -279,14 +387,14 @@ class Watcher:
             return
         try:
             store.set_status(meeting_id, "working", "Polishing transcript")
-            changed, batches, err = polish.polish(meeting_id, self.llm_model)
+            changed, batches, err = polish.polish(meeting_id)
             if changed:
                 store.log_event(meeting_id, f"Polished {changed} transcript line(s) over {batches} batch(es)")
             elif err:
                 store.log_event(meeting_id, f"Transcript polish skipped: {err}")
             else:
                 store.log_event(meeting_id, "Transcript already clean")
-            sugg = polish.suggest_speakers(meeting_id, self.llm_model)
+            sugg = polish.suggest_speakers(meeting_id)
             if sugg:
                 store.log_event(meeting_id,
                                 "Speaker suggestions: " + ", ".join(f"{s['speaker']} → {s['name']}" for s in sugg))
@@ -301,13 +409,20 @@ class Watcher:
 
     def meeting_folder(self, meeting_id, title):
         base = self.slug(f"{meeting_id}-{title}")
-        path = os.path.join(self.meetings_dir, base)
+        path = os.path.join(self._paths(meeting_id)["meetings"], base)
         os.makedirs(path, exist_ok=True)
         return base
 
     def resummarize(self, meeting_id):
         """Re-run only the summary from the saved transcript (fast, keeps labels).
         Waits for any running job first (one job at a time)."""
+        token = self._bind(meeting_id)
+        try:
+            self._resummarize(meeting_id)
+        finally:
+            store.CURRENT_USER.reset(token)
+
+    def _resummarize(self, meeting_id):
         m = store.one("select * from meetings where id=?", (meeting_id,))
         if not m or not m["transcript_text"]:
             return
@@ -315,9 +430,10 @@ class Watcher:
             store.set_status(meeting_id, "working", "Summarizing")
             store.log_event(meeting_id, "Re-summarizing from the saved transcript")
             try:
-                result = summarize.summarize(m["transcript_text"], self.llm_model,
+                result = summarize.summarize(m["transcript_text"],
                                              known_people=store.known_people(),
-                                             style=store.get_setting("style", "general"))
+                                             style=self.meeting_style(meeting_id),
+                                             reader=self.reader_name())
                 for item in result.get("action_items") or []:
                     item["owner"] = store.canonical_owner(item.get("owner"))
                 prev_done = {a["task"].strip().lower(): a["done"] for a in
@@ -338,8 +454,28 @@ class Watcher:
                 store.set_status(meeting_id, "error", "", str(exc))
                 store.log_event(meeting_id, f"Re-summary failed: {exc}")
 
-    def rewrite_brief(self, meeting_id):
+    def meeting_style(self, meeting_id):
+        """The template for this meeting, or the account default."""
+        row = store.one("select summary_style from meetings where id=?", (meeting_id,))
+        style = ((row or {}).get("summary_style") or "").strip()
+        if style in summarize.STYLES:
+            return style
+        return store.get_setting("style", "general") or "general"
+
+    def rewrite_brief(self, meeting_id, replace=False):
         """Re-write only the narrative summary from the stored structured record."""
+        token = self._bind(meeting_id)
+        try:
+            self._rewrite_brief(meeting_id, replace=replace)
+        finally:
+            store.CURRENT_USER.reset(token)
+
+    def reader_name(self):
+        """Name of the account the current meeting belongs to; briefs address them as "you"."""
+        user = store.user_by_id(store.uid() or store.owner_id()) or {}
+        return (user.get("name") or "").strip()
+
+    def _rewrite_brief(self, meeting_id, replace=False):
         m = store.one("select * from meetings where id=?", (meeting_id,))
         if not m:
             return
@@ -356,8 +492,11 @@ class Watcher:
             store.set_status(meeting_id, "working", "Writing the brief")
             store.log_event(meeting_id, "Rewriting the brief from the saved notes")
             try:
-                brief = summarize.write_brief(data, self.llm_model, store.get_setting("style", "general"))
-                if len(brief) > len(m["summary"] or ""):
+                brief = summarize.write_brief(data, self.meeting_style(meeting_id), self.reader_name())
+                longer = len(brief) > len(m["summary"] or "")
+                # An interview rewrite is a different shape, so a shorter brief can still be the one to keep.
+                replaced = replace and len(brief) >= 800
+                if longer or replaced:
                     store.run("update meetings set summary=?, status='done', detail='' where id=?",
                               (brief, meeting_id))
                     store.fts_update(meeting_id, m["title"], brief, m["transcript_text"])
@@ -375,7 +514,7 @@ class Watcher:
 
         m = store.one("select * from meetings where id=?", (meeting_id,))
         folder = m["folder"]
-        path = os.path.join(self.meetings_dir, folder)
+        path = os.path.join(self._paths(meeting_id)["meetings"], folder)
         os.makedirs(path, exist_ok=True)
         actions = store.all_rows(
             "select * from action_items where meeting_id=? order by position", (meeting_id,))
@@ -516,7 +655,7 @@ class Watcher:
         if not src:
             raise RuntimeError("no archived recording to cut from")
         m = store.one("select folder from meetings where id=?", (meeting_id,))
-        dest_dir = os.path.join(self.clips_dir, m["folder"])
+        dest_dir = os.path.join(self._paths(meeting_id)["clips"], m["folder"])
         os.makedirs(dest_dir, exist_ok=True)
         name = f"clip-{int(start):06d}-{int(end):06d}.mp3"
         dest = os.path.join(dest_dir, name)
@@ -532,9 +671,10 @@ class Watcher:
 
     def clips_for(self, meeting_id):
         m = store.one("select folder from meetings where id=?", (meeting_id,))
-        if not m or not os.path.isdir(os.path.join(self.clips_dir, m["folder"])):
+        clip_dir = os.path.join(self._paths(meeting_id)["clips"], m["folder"]) if m else ""
+        if not m or not os.path.isdir(clip_dir):
             return []
-        return sorted(os.listdir(os.path.join(self.clips_dir, m["folder"])))
+        return sorted(os.listdir(clip_dir))
 
     def ensure_meeting_voices(self, meeting_id, force=False):
         """Compute voice fingerprints for a meeting's speakers.
@@ -568,26 +708,34 @@ class Watcher:
                     store.log_event(meeting_id, f"Voice profile saved for {spk_name}")
         shutil.rmtree(work, ignore_errors=True)
 
-    def _to_errors(self, path, name, message):
+    def _to_errors(self, path, name, message, user_id=None):
         try:
-            os.makedirs(self.errors_dir, exist_ok=True)
-            stem, ext = os.path.splitext(name)
-            dest = os.path.join(self.errors_dir, self.unique(self.errors_dir, name))
-            shutil.move(path, dest)
-            with open(os.path.join(self.errors_dir, stem + ".error.txt"), "w") as f:
+            errors = self.dirs_for(user_id)["errors"] if user_id else self.errors_dir
+            os.makedirs(errors, exist_ok=True)
+            stem, _ext = os.path.splitext(name)
+            if os.path.isfile(path):
+                dest = os.path.join(errors, self.unique(errors, name))
+                shutil.move(path, dest)
+            with open(os.path.join(errors, stem + ".error.txt"), "w") as f:
                 f.write(message + "\n")
         except OSError:
             log.exception("could not move failed file to Errors")
 
     def retry(self, meeting_id):
         """Re-queue an errored meeting from its copy in Archive or Errors."""
-        m = store.one("select source_name from meetings where id=?", (meeting_id,))
+        m = store.one("select source_name, user_id from meetings where id=?", (meeting_id,))
         if not m:
             return False
-        for d in (self.archive_dir, self.errors_dir, os.path.join(self.work_dir, "staging")):
+        paths = self.dirs_for(m["user_id"])
+        for d in (paths["archive"], paths["errors"], os.path.join(self.work_dir, "staging")):
             cand = os.path.join(d, m["source_name"])
             if os.path.isfile(cand):
-                shutil.copy(cand, os.path.join(self.watch_dir, m["source_name"]))
+                # The owner's Inbox is pCloud. Everyone else's retry stays in their own inbox.
+                if m["user_id"] and m["user_id"] != store.owner_id():
+                    dest_dir = self.user_inbox(m["user_id"])
+                else:
+                    dest_dir = self.watch_dir
+                shutil.copy(cand, os.path.join(dest_dir, m["source_name"]))
                 store.set_status(meeting_id, "queued", "Re-queued")
                 store.log_event(meeting_id, "Re-queued for another run")
                 return True
@@ -597,12 +745,20 @@ class Watcher:
         """Rerun a meeting. Full pipeline from the archived copy when available,
         otherwise just the summary from the stored transcript. Waits for any
         running job to finish first (one job at a time)."""
+        token = self._bind(meeting_id)
+        try:
+            self._reprocess(meeting_id)
+        finally:
+            store.CURRENT_USER.reset(token)
+
+    def _reprocess(self, meeting_id):
         m = store.one("select * from meetings where id=?", (meeting_id,))
         if not m:
             return
+        paths = self.dirs_for(m["user_id"])
         with self.lock:
             source = None
-            for d in (self.archive_dir, self.errors_dir, os.path.join(self.work_dir, "staging")):
+            for d in (paths["archive"], paths["errors"], os.path.join(self.work_dir, "staging")):
                 cand = os.path.join(d, m["source_name"])
                 if os.path.isfile(cand):
                     source = cand
@@ -617,23 +773,24 @@ class Watcher:
                     store.log_event(meeting_id, f"Re-run failed: {exc}")
                 return
             if m["transcript_text"]:
-                self.resummarize(meeting_id)  # re-entrant lock
+                self._resummarize(meeting_id)  # re-entrant lock; account already bound
             else:
                 store.log_event(meeting_id, "Nothing to re-run: no archived recording and no transcript")
 
     def recording_path(self, meeting_id):
         """The archived recording for a meeting, or None."""
-        m = store.one("select source_name, archive from meetings where id=?", (meeting_id,))
+        m = store.one("select source_name, archive, user_id from meetings where id=?", (meeting_id,))
         if not m:
             return None
+        archive = self.dirs_for(m["user_id"])["archive"]
         if m["archive"]:
-            cand = os.path.join(self.archive_dir, m["archive"])
+            cand = os.path.join(archive, m["archive"])
             if os.path.isfile(cand):
                 return cand
         stem, ext = os.path.splitext(m["source_name"])
-        cands = sorted(g for g in os.listdir(self.archive_dir)
-                       if g.startswith(stem) and g.endswith(ext)) if os.path.isdir(self.archive_dir) else []
-        return os.path.join(self.archive_dir, cands[0]) if cands else None
+        cands = sorted(g for g in os.listdir(archive)
+                       if g.startswith(stem) and g.endswith(ext)) if os.path.isdir(archive) else []
+        return os.path.join(archive, cands[0]) if cands else None
 
     @staticmethod
     def slug(text):

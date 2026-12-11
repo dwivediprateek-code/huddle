@@ -3,6 +3,7 @@
 Design system: see UI-001-DESIGN-SYSTEM.md and design-preview.html.
 """
 import html
+import hashlib
 import json
 import logging
 import os
@@ -11,14 +12,18 @@ import shutil
 import string
 import sys
 import threading
+import time
 import urllib.parse
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
 import database as store
 import polish
+import retrieval
 import summarize
 import transcribe
+import uploadutil
 import voices
 from watch import Watcher
 
@@ -50,8 +55,7 @@ def env(key, default):
 
 WATCHER = Watcher(env("HUDDLE_WATCH_DIR", "~/pCloudDrive/Huddle/Inbox"),
                   env("HUDDLE_OUT_DIR", "~/pCloudDrive/Huddle"),
-                  env("HUDDLE_WHISPER_MODEL", "small"),
-                  env("HUDDLE_LLM", "gemma4:12b"))
+                  env("HUDDLE_WHISPER_MODEL", "small"))
 
 
 def esc(t):
@@ -155,22 +159,48 @@ def speakers_of(meeting_id, limit=3):
     return [r["speaker"] for r in rows]
 
 
+def named_speakers(meeting_id, limit=4):
+    rows = store.all_rows(
+        "select speaker, sum(end-start) sec from transcript_lines where meeting_id=? and speaker!=''"
+        " group by speaker order by sec desc", (meeting_id,))
+    return [r["speaker"] for r in rows
+            if r["speaker"] and not r["speaker"].lower().startswith("speaker")][:limit]
+
+
+_NOT_A_TEAM = re.compile(
+    r"\b(team|crew|group|squad|legal|hr|recruiting|recruitment|finance|vendor|panel|board)\b|/", re.I)
+
+
+def is_person_name(name):
+    return store.is_real_person(name) and not _NOT_A_TEAM.search(name)
+
+
+def _uid():
+    return store.uid() or store.owner_id()
+
+
 def nav_counts():
-    meetings = store.one("select count(*) c from meetings")["c"]
-    tasks = store.one("select count(*) c from action_items where done=0")["c"]
+    user_id = _uid()
+    meetings = store.one("select count(*) c from meetings where user_id=?", (user_id,))["c"]
+    tasks = len([a for a in store.open_actions()
+                 if not a["done"] and is_mine(a["owner"])])
     return meetings, tasks
 
 
 def page_shell(body, nav="home", title=""):
     _, tasks = nav_counts()
+    person = store.user_by_id(store.uid()) if store.uid() else None
     return string.Template(PAGE).substitute(
         body=body, page_title=esc(title or "Meetings"),
         on_home=("on" if nav == "home" else ""),
         on_tasks=("on" if nav == "tasks" else ""),
+        on_people=("on" if nav == "people" else ""),
         on_ask=("on" if nav == "ask" else ""),
         on_search=("on" if nav == "search" else ""),
         on_settings=("on" if nav == "settings" else ""),
-        cnt_tasks=f"<span class='cnt'>{tasks}</span>" if tasks else "")
+        cnt_tasks=f"<span class='cnt'>{tasks}</span>" if tasks else "",
+        user_name=esc((person or {}).get("name") or "").replace("$", "&#36;"),
+        user_email=esc((person or {}).get("email") or "").replace("$", "&#36;"))
 
 
 def layout(body, nav="home", title=""):
@@ -199,202 +229,627 @@ def fmt_minutes(seconds):
     return f"{h}h {m:02d}m" if h else f"{m}m"
 
 
-def page_home():
-    import datetime
-    meetings = store.all_rows("select * from meetings order by id desc limit 24")
-    inbox_names = []
+def my_names(user_id=None):
+    person = store.user_by_id(user_id or _uid()) or {}
+    full = (person.get("name") or "").strip().lower()
+    names = {full} if full else set()
+    if full:
+        names.add(full.split()[0])
+    return names
+
+
+def is_mine(owner, user_id=None):
+    owner = (owner or "").strip().lower()
+    if not owner:
+        return False
+    return any(owner == n or owner.startswith(n + " ") for n in my_names(user_id))
+
+
+def person_url(name):
+    return "/person/" + urllib.parse.quote((name or "").strip(), safe="")
+
+
+def day_label(value):
     try:
-        inbox_names = sorted(n for n in os.listdir(WATCHER.watch_dir)
-                             if not n.startswith(".") and transcribe.is_audio(n))
-    except OSError:
-        pass
+        d = date.fromisoformat((value or "")[:10])
+    except ValueError:
+        return value or ""
+    today = date.today()
+    if d == today:
+        return "Today"
+    if d == today - timedelta(days=1):
+        return "Yesterday"
+    return d.strftime("%a %d %b")
+
+
+def week_start(value):
+    try:
+        d = date.fromisoformat((value or "")[:10])
+    except ValueError:
+        return None
+    return d - timedelta(days=d.weekday())
+
+
+def week_label(value):
+    ws = week_start(value)
+    if not ws:
+        return "Earlier"
+    this_ws = date.today() - timedelta(days=date.today().weekday())
+    if ws == this_ws:
+        return "This week"
+    if ws == this_ws - timedelta(days=7):
+        return "Last week"
+    return f"Week of {ws.strftime('%d %b')}"
+
+
+def due_bucket(action):
+    if action.get("done"):
+        return ("done", "Done")
+    due = (action.get("due") or "")[:10]
+    if not due:
+        return ("none", "No date")
+    try:
+        d = date.fromisoformat(due)
+    except ValueError:
+        return ("later", "Later")
+    today = date.today()
+    if d < today:
+        return ("overdue", "Overdue")
+    if d == today:
+        return ("today", "Today")
+    if d <= today + timedelta(days=7):
+        return ("week", "This week")
+    return ("later", "Later")
+
+
+def open_count(mid):
+    return store.one("select count(*) c from action_items where meeting_id=? and done=0"
+                     " and dismissed=0", (mid,))["c"]
+
+
+def summary_snippet(m, n=120):
+    text = plain(m.get("headline") or m.get("summary") or "")
+    return text[:n]
+
+
+def mini_wave(mid, bars=72):
+    peaks = []
+    path = os.path.join(ROOT, "media", "peaks", f"{mid}.json")
+    if os.path.isfile(path):
+        try:
+            peaks = json.load(open(path))
+        except Exception:  # noqa: BLE001
+            peaks = []
+    if peaks:
+        live = [i for i, p in enumerate(peaks) if p > 0.04]
+        if live:
+            peaks = peaks[live[0]:live[-1] + 1]
+        step = max(1, len(peaks) // bars)
+        vals = [max(0.18, min(1.0, peaks[i] * 1.15)) for i in range(0, len(peaks), step)][:bars]
+    else:
+        vals = [0.35] * bars
+    return ("<div class='wave mini'>" + "".join(
+        f"<i style='height:{max(12, int(v * 100))}%'></i>" for v in vals) + "</div>")
+
+
+def sp_class(name):
+    return f"sp{sum(ord(c) for c in (name or '').strip().lower()) % SP_COLORS}"
+
+
+def speaker_segments(mid):
+    """Who spoke when, as (speaker, start, end) runs with silences folded in."""
+    lines = store.all_rows(
+        "select speaker, start, end from transcript_lines where meeting_id=? order by position", (mid,))
+    runs = []
+    for l in lines:
+        spk = (l["speaker"] or "").strip()
+        if not spk:
+            continue
+        start, end = float(l["start"] or 0), float(l["end"] or 0)
+        if runs and runs[-1][0] == spk:
+            runs[-1][2] = max(runs[-1][2], end)
+        else:
+            runs.append([spk, start, max(start, end)])
+    for i in range(len(runs) - 1):  # each run lasts until the next voice starts
+        runs[i][2] = max(runs[i][2], runs[i + 1][1])
+    return runs
+
+
+def talk_shares(mid):
+    totals = {}
+    for spk, a, b in speaker_segments(mid):
+        totals[spk] = totals.get(spk, 0.0) + max(0.0, b - a)
+    whole = sum(totals.values()) or 1.0
+    return sorted(((k, round(100 * v / whole)) for k, v in totals.items()), key=lambda kv: -kv[1])
+
+
+def speaker_label(name):
+    return "You" if is_mine(name) else name
+
+
+def speaker_ribbon(mid, cls=""):
+    """The meeting drawn as who spoke when: one coloured run per turn."""
+    runs = speaker_segments(mid)
+    if not runs:
+        return ""
+    t0, t1 = runs[0][1], runs[-1][2]
+    span = max(1.0, t1 - t0)
+    parts, carry = [], 0.0
+    for spk, a, b in runs:
+        w = 100 * (b - a) / span + carry
+        if w < (0.35 if "big" in cls else 0.9):  # too thin to see; give its width to the next turn
+            carry = w
+            continue
+        carry = 0.0
+        parts.append(f"<i class='{sp_class(spk)}' style='width:{w:.2f}%' title=\"{esc(speaker_label(spk))}\"></i>")
+    return f"<div class='ribbon {cls}' role='img' aria-label='Who spoke when'>{''.join(parts)}</div>"
+
+
+def ribbon_legend(mid, limit=4):
+    shares = [kv for kv in talk_shares(mid) if kv[1] > 0][:limit]
+    return "".join(f"<span class='rl'><i class='{sp_class(k)}'></i>{esc(speaker_label(k))} {v}%</span>"
+                   for k, v in shares)
+
+
+def long_date(value):
+    try:
+        d = date.fromisoformat((value or "")[:10])
+    except ValueError:
+        return value or ""
+    today = date.today()
+    if d == today:
+        return "Today"
+    if d == today - timedelta(days=1):
+        return "Yesterday"
+    return f"{d.strftime('%A')} {d.day} {d.strftime('%B')}" + ("" if d.year == today.year else f" {d.year}")
+
+
+def short_date(value):
+    try:
+        d = date.fromisoformat((value or "")[:10])
+    except ValueError:
+        return value or ""
+    return f"{d.day} {d.strftime('%b')}"
+
+
+def heard_quote(mid, speaker, name):
+    """A line where someone else says the suggested name: evidence you can check."""
+    first = (name or "").split()[0] if name else ""
+    if not first:
+        return None
+    row = store.one(
+        "select text, start from transcript_lines where meeting_id=? and speaker!=? and"
+        " lower(text) like ? order by position limit 1", (mid, speaker, f"%{first.lower()}%"))
+    if not row:
+        return None
+    text = row["text"].strip()
+    i = text.lower().find(first.lower())
+    if len(text) > 90:
+        lo = max(0, i - 40)
+        text = ("…" if lo else "") + text[lo:lo + 90].strip() + "…"
+    return text, float(row["start"] or 0)
+
+
+def people_list(user_id=None):
+    user_id = user_id or _uid()
+    names = set(store.known_people(user_id))
+    for r in store.all_rows(
+            "select distinct l.speaker from transcript_lines l join meetings m on m.id=l.meeting_id"
+            " where m.user_id=? and m.status='done'", (user_id,)):
+        if r["speaker"]:
+            names.add(r["speaker"])
+    for r in store.all_rows(
+            "select distinct a.owner from action_items a join meetings m on m.id=a.meeting_id"
+            " where m.user_id=? and a.owner!=''", (user_id,)):
+        if r["owner"]:
+            names.add(r["owner"])
+    out = []
+    for name in names:
+        if not is_person_name(name) or name.lower() in my_names(user_id):
+            continue
+        meetings = store.all_rows(
+            "select distinct m.id, m.title, m.created, m.held_on from meetings m"
+            " join transcript_lines l on l.meeting_id=m.id"
+            " where m.user_id=? and m.status='done' and lower(l.speaker)=lower(?)"
+            " order by coalesce(nullif(m.held_on,''), m.created) desc", (user_id, name))
+        owed = store.one(
+            "select count(*) c from action_items a join meetings m on m.id=a.meeting_id"
+            " where m.user_id=? and a.done=0 and a.dismissed=0 and lower(a.owner)=lower(?)",
+            (user_id, name))["c"]
+        if not meetings and not owed:
+            continue
+        out.append({"name": name, "meetings": len(meetings), "open": owed,
+                    "last": (meetings[0]["held_on"] or meetings[0]["created"])[:10] if meetings else "",
+                    "voice": store.voice_profile(name, user_id) is not None})
+    out.sort(key=lambda p: (p["last"] or "", p["name"]), reverse=True)
+    return out
+
+
+def person_data(name, user_id=None):
+    user_id = user_id or _uid()
+    meetings = store.all_rows(
+        "select distinct m.* from meetings m join transcript_lines l on l.meeting_id=m.id"
+        " where m.user_id=? and m.status='done' and lower(l.speaker)=lower(?)"
+        " order by coalesce(nullif(m.held_on,''), m.created) desc", (user_id, name))
+    ids = [m["id"] for m in meetings]
+    marks = ",".join("?" for _ in ids) or "null"
+    owed = store.all_rows(
+        "select a.*, m.title, m.created, m.source_name from action_items a"
+        " join meetings m on m.id=a.meeting_id"
+        " where m.user_id=? and a.done=0 and a.dismissed=0 and lower(a.owner)=lower(?)"
+        " order by a.due='', a.due, a.id", (user_id, name))
+    mine = store.all_rows(
+        f"select a.*, m.title, m.created, m.source_name from action_items a"
+        f" join meetings m on m.id=a.meeting_id"
+        f" where a.meeting_id in ({marks}) and a.done=0 and a.dismissed=0"
+        f" and a.owner!='' order by a.due='', a.due, a.id", tuple(ids)) if ids else []
+    mine = [a for a in mine if is_mine(a["owner"], user_id)]
+    questions = []
+    insights = []
+    if meetings:
+        for m in meetings[:3]:
+            try:
+                questions.extend(json.loads(m["open_questions"] or "[]"))
+            except ValueError:
+                pass
+            try:
+                insights.extend(json.loads(m["insights"] or "[]"))
+            except ValueError:
+                pass
+    topics = []
+    for m in meetings[:3]:
+        try:
+            for t in json.loads(m["topics"] or "[]"):
+                if t not in topics:
+                    topics.append(t)
+        except ValueError:
+            pass
+    talk = 0.0
+    total = 0.0
+    if ids:
+        rows = store.all_rows(
+            f"select start, end, speaker from transcript_lines where meeting_id in ({marks})",
+            tuple(ids))
+        for l in rows:
+            secs = max(0.0, (l["end"] or 0) - (l["start"] or 0))
+            total += secs
+            if (l["speaker"] or "").lower() == name.lower():
+                talk += secs
+    return {"name": name, "meetings": meetings, "owed": owed, "mine": mine,
+            "questions": questions, "insights": insights, "topics": topics[:8],
+            "last": meetings[0] if meetings else None,
+            "talk_pct": int(round(100 * talk / total)) if total else 0,
+            "voice": store.voice_profile(name, user_id) is not None}
+
+
+def prep_text(data):
+    m = data.get("last") or {}
+    lines = [f"Prep: {data['name']}"]
+    if m:
+        lines.append(f"Last met: {(m.get('held_on') or m.get('created'))[:10]} — {m.get('title') or ''}")
+        if m.get("headline"):
+            lines.append(m["headline"])
+        if m.get("summary"):
+            lines.append(plain(m["summary"])[:700])
+        try:
+            decisions = json.loads(m.get("decisions") or "[]")
+        except ValueError:
+            decisions = []
+        if decisions:
+            lines.append("Decisions: " + "; ".join(decisions[:4]))
+    if data["owed"]:
+        lines.append("They owe you: " + "; ".join(a["task"] for a in data["owed"][:6]))
+    if data["mine"]:
+        lines.append("You owe them: " + "; ".join(a["task"] for a in data["mine"][:6]))
+    if data["questions"]:
+        lines.append("Open questions: " + "; ".join(data["questions"][:5]))
+    return "\n".join(lines)
+
+
+def upload_card():
+    return """
+<form class="card uploadcard" method="post" action="/upload" enctype="multipart/form-data">
+<h3>Upload a recording</h3>
+<div class="row">
+<input type="file" name="file" accept="audio/*,video/*,.mp3,.m4a,.wav,.mp4,.mov,.mkv,.webm,.ogg,.opus,.aac,.flac,.wma,.amr,.3gp,.aiff" required>
+<button class="btn primary" type="submit">Upload</button>
+</div>
+<p class="sub" style="margin:10px 0 0">Wav, mp3, m4a, mp4, and the other formats Huddle already transcribes. The file stays on this machine and is not placed in the pCloud Inbox.</p>
+</form>"""
+
+
+def page_home(uploaded=False):
+    import datetime
+    user_id = _uid()
+    owner = user_id == store.owner_id()
+    meetings = store.all_rows(
+        "select * from meetings where user_id=? order by id desc limit 60", (user_id,))
+    done = [m for m in meetings if m["status"] == "done"]
+    acts = store.open_actions()
+    mine = [a for a in acts if not a["done"] and is_mine(a["owner"])]
+    waiting = [a for a in acts if not a["done"] and not is_mine(a["owner"])]
+    inbox_names = []
+    scan = [WATCHER.user_inbox(user_id)]
+    if owner:
+        scan.insert(0, WATCHER.watch_dir)
+    for folder in scan:
+        try:
+            inbox_names.extend(n for n in os.listdir(folder)
+                               if not n.startswith(".") and transcribe.is_audio(n))
+        except OSError:
+            pass
+    inbox_names = sorted(set(inbox_names))
     notice = ""
-    if not summarize.ollama_ok(WATCHER.llm_model):
-        notice += f'<div class="notice">Ollama is not answering at 127.0.0.1:11434, or {esc(WATCHER.llm_model)} is not pulled. Summaries will fail until it is running.</div>'
-    if not os.path.isdir(WATCHER.watch_dir):
+    if uploaded:
+        notice += '<div class="notice">Upload received. It will show up here when processing starts.</div>'
+    if not summarize.llm_ready():
+        notice += ('<div class="notice">The OpenCode service is not reachable, so summaries '
+                   'and Ask Huddle will fail until it is running. Start OpenCode or check '
+                   '<a href="/settings">Settings</a>.</div>')
+    if owner and not os.path.isdir(WATCHER.watch_dir):
         notice += f'<div class="notice">The watch folder does not exist yet: <b>{esc(WATCHER.watch_dir)}</b>. Create it (or let pCloud sync) and drop recordings there.</div>'
 
     if not meetings:
-        return page_shell(notice + empty_state(
-            "◷", "No meetings yet",
-            f"Drop a recording into <b>{esc(WATCHER.watch_dir)}</b> in pCloud. Huddle transcribes it, "
-            "labels the speakers, and writes the summary here and into your pCloud folder.",
-            ("/settings", "Check the setup")), nav="home", title="Home")
+        hint = (f"Drop a recording into <b>{esc(WATCHER.watch_dir)}</b> in pCloud, or add one "
+                f"with the button in the sidebar. " if owner else "Add a recording with the sidebar button. ")
+        empty = f"""<div class="empty"><div class="eg">◷</div><b>No meetings yet</b>
+<p>{hint}Huddle transcribes it, labels the speakers, and writes the summary here.</p>
+<form method="post" action="/upload" enctype="multipart/form-data" class="row" style="justify-content:center">
+<input type="file" name="file" accept="audio/*,video/*,.mp3,.m4a,.wav,.mp4,.mov,.mkv,.webm,.ogg,.opus" required>
+<button class="btn primary">Add recording</button></form></div>"""
+        return page_shell(notice + empty, nav="home", title="Today")
 
-    week_ago = (datetime.date.today() - datetime.timedelta(days=7)).strftime("%Y-%m-%d %H:%M")
-    n_week = store.one("select count(*) c from meetings where status='done' and created >= ?", (week_ago,))["c"]
-    acts = store.open_actions()
-    open_n = len([a for a in acts if not a["done"]])
-    overdue_n = len([a for a in acts if a["overdue"]])
-    talk = store.one("select cast(coalesce(sum(l.end-l.start),0) as int) s from transcript_lines l"
-                     " join meetings m on m.id=l.meeting_id where m.status='done'")["s"]
+    today = datetime.date.today()
+    this_ws = today - datetime.timedelta(days=today.weekday())
+    n_week = store.one(
+        "select count(*) c from meetings where status='done' and user_id=?"
+        " and coalesce(nullif(held_on,''), created) >= ?",
+        (user_id, this_ws.isoformat()))["c"]
 
-    # needs attention
-    attn = []
-    for a in acts:
-        if a["overdue"]:
-            attn.append(f"<div class='act overdue'><span class='cbx' data-act='{a['id']}'></span>"
-                        f"<span><b>{esc(a['task'])}</b> <span class='chip bad'>overdue · {esc(a['owner'] or 'no owner')}</span>"
-                        f" — <a href=\"/meeting/{a['meeting_id']}\">{esc(a['title']) or esc(a['source_name'])}</a></span></div>")
-    for m in meetings:
-        if m["status"] == "error":
-            attn.append(f"<div class='act'><span class='chip bad'>error</span><span>"
-                        f"<a href=\"/meeting/{m['id']}\">{esc(m['title']) or esc(m['source_name'])}</a> — "
-                        f"{esc((m['error'] or '')[:90])} "
-                        f"<form style='display:inline' method='post' action='/meeting/{m['id']}/retry'>"
-                        f"<button class='btn mini'>Retry</button></form></span></div>")
-    attn_html = f"<div class='card'><h3>Needs attention</h3>{''.join(attn)}</div>" if attn else ""
-
-    # meetings grouped by date
-    groups = []
-    for m in meetings:
-        day = (m["created"] or "")[:10]
-        if not groups or groups[-1][0] != day:
-            groups.append((day, []))
-        groups[-1][1].append(m)
-
-    today = datetime.date.today().isoformat()
-    yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
-
-    def cards_for(items):
-        out = []
-        for m in items:
-            acts_open = store.db().execute(
-                "select count(*) c from action_items where meeting_id=? and done=0", (m["id"],)).fetchone()["c"]
-            avs = "".join(avatar(s, "sm") for s in speakers_of(m["id"]))
-            title = esc(m["title"]) or esc(m["source_name"])
-            if m["status"] == "working":
-                inner = ("<div class='sk' style='width:88%'></div><div class='sk' style='width:64%'></div>"
-                         "<div class='sk' style='width:76%'></div>")
-                foot = f"<span class='chip work'><span class='spin'>◌</span> {esc(m['detail'] or 'working')}</span>"
-            elif m["status"] == "error":
-                inner = f"<p class='errline'>Processing failed — {esc((m['error'] or 'no details')[:120])}</p>"
-                foot = ("<span class='statusdot bad'></span><span>failed</span>"
-                        f"<span class='sp'></span><span>{esc(m['created'][:10])}</span>")
-            else:
-                inner = f"<p>{esc(plain(m['summary'])[:230])}</p>"
-                bits = ["<span class='statusdot ok'></span><span>done</span>"]
-                if m["duration"]:
-                    bits.append(f"<span class='sp'></span><span>{fmt_minutes(m['duration'])}</span>")
-                if avs:
-                    bits.append(f"<span class='sp'></span><span class='avatars'>{avs}</span>")
-                if acts_open:
-                    bits.append(f"<span class='sp'></span><span>⚠ {acts_open} open</span>")
-                foot = "".join(bits)
-            out.append(f"<div class='mcard' onclick=\"location.href='/meeting/{m['id']}'\">"
-                       f"<div class='t'>{title}</div>{inner}<div class='foot'>{foot}</div></div>")
-        return "".join(out)
-
-    sections = []
-    for day, items in groups:
-        if day == today:
-            label = "Today"
-        elif day == yesterday:
-            label = "Yesterday"
+    # ---- needs you: one attention list, at most three rows ----
+    needs = []
+    overdue = next((a for a in mine if a["overdue"]), None) or next(
+        (a for a in acts if a["overdue"]), None)
+    if overdue:
+        owner_name = (overdue["owner"] or "").strip()
+        if is_mine(owner_name):
+            whose = ""
+        elif store.is_real_person(owner_name):
+            whose = f", owned by {esc(owner_name)}"
         else:
-            try:
-                label = datetime.date.fromisoformat(day).strftime("%a %d %b")
-            except ValueError:
-                label = day
-        sections.append(f"<div class='sect'><h2>{esc(label)}</h2>"
-                        f"<span class='sub'>{len(items)} meeting{'s' if len(items) != 1 else ''}</span></div>"
-                        f"<div class='mcards'>{cards_for(items)}</div>")
+            whose = ", no owner yet"
+        needs.append(f"""<div class="todo-row"><div class="todo-text"><mark>Overdue since {short_date(overdue['due'])}</mark> {esc(overdue['task'])}
+<small>From {esc(overdue['title'] or overdue['source_name'])}{whose}</small></div>
+<div class="todo-acts"><button class="btn mini" data-snooze="{overdue['id']}">Snooze</button>
+<a class="btn mini" href="/meeting/{overdue['meeting_id']}">Open meeting</a>
+<button class="btn mini primary" data-act-done="{overdue['id']}">Mark done</button></div></div>""")
 
-    topic_list = [t.strip() for t in store.get_setting("topics", "").split(",") if t.strip()]
-    topics_html = ""
-    if topic_list:
-        week = store.all_rows("select transcript_text from meetings where status='done' and created >= ?", (week_ago,))
-        corpus = " ".join(r["transcript_text"].lower() for r in week)
-        chips = "".join(f"<a class='chip' href=\"/search?q={esc(t)}&kind=transcripts\">{esc(t)} × {corpus.count(t.lower())}</a> "
-                        for t in topic_list)
-        topics_html = f"<div class='card'><h3>Topics this week</h3><div class='row'>{chips}</div></div>"
+    for m in done:
+        try:
+            suggestions = json.loads(m["speaker_suggestions"] or "[]")
+        except ValueError:
+            suggestions = []
+        labels = {r["speaker"] for r in store.all_rows(
+            "select distinct speaker from transcript_lines where meeting_id=?", (m["id"],))}
+        suggestions = [s for s in suggestions if s.get("speaker") in labels]
+        if not suggestions or len(needs) >= 3:
+            continue
+        sug = suggestions[0]
+        start = store.one(
+            "select start from transcript_lines where meeting_id=? and speaker=?"
+            " order by position limit 1", (m["id"], sug.get("speaker"))) or {"start": 0}
+        hear = (f'<button class="btn mini" data-hear-mid="{m["id"]}" data-hear-t="{float(start["start"] or 0):.2f}">▶ Hear them</button>'
+                if WATCHER.recording_path(m["id"]) else "")
+        quote = heard_quote(m["id"], sug.get("speaker"), sug.get("name"))
+        evidence = (f"Someone says “{esc(quote[0])}”" if quote
+                    else "Matched from how people address each other")
+        needs.append(f"""<div class="todo-row"><div class="todo-text"><mark>Who is {esc(sug.get('speaker'))}?</mark> Probably {esc(sug.get('name'))}, in “{esc(m['title'] or m['source_name'])}”
+<small>{evidence}</small></div>
+<div class="todo-acts">{hear}<a class="btn mini" href="/meeting/{m['id']}">Someone else</a>
+<form method="post" action="/meeting/{m['id']}/apply-suggestion" style="margin:0">
+<input type="hidden" name="speaker" value="{esc(sug.get('speaker'))}">
+<input type="hidden" name="name" value="{esc(sug.get('name'))}">
+<button class="btn mini primary">It's {esc(sug.get('name'))}</button></form></div></div>""")
+        break
+
+    failed = next((m for m in meetings if m["status"] == "error"), None)
+    if failed and len(needs) < 3:
+        needs.append(f"""<div class="todo-row"><div class="todo-text"><mark class="bad">Couldn't finish</mark> “{esc(failed['title'] or failed['source_name'])}”
+<small>{esc((failed['error'] or 'No details were recorded')[:110])}</small></div>
+<div class="todo-acts"><a class="btn mini" href="/meeting/{failed['id']}">Open</a>
+<form method="post" action="/meeting/{failed['id']}/retry" style="margin:0">
+<button class="btn mini primary">Try again</button></form></div></div>""")
+
+    if waiting and len(needs) < 3:
+        by_owner = {}
+        for a in waiting:
+            owner_name = (a["owner"] or "").strip()
+            if is_person_name(owner_name):
+                by_owner.setdefault(owner_name, []).append(a)
+        if by_owner:
+            owner_name = max(by_owner, key=lambda k: (len(by_owner[k]), k))
+            items = sorted(by_owner[owner_name], key=lambda a: (a["created"] or "", a["id"]))
+            oldest = items[0]
+            age = ""
+            try:
+                days = (today - datetime.date.fromisoformat((oldest["created"] or "")[:10])).days
+                age = f"The oldest, from {days} days ago: " if days > 1 else "The oldest: "
+            except ValueError:
+                age = "The oldest: "
+            nudge = (f"Hi {owner_name.split()[0]}, a quick reminder on: "
+                     + "; ".join(a["task"] for a in items[:4]))
+            nudge_attr = esc(nudge).replace("\n", " ")
+            n = len(items)
+            needs.append(f"""<div class="todo-row"><div class="todo-text">{avatar(owner_name, 'sm')} {esc(owner_name)} owes you {n} thing{'s' if n != 1 else ''}. {age}{esc(oldest['task'])}
+<small>From {esc(oldest['title'] or oldest['source_name'])}</small></div>
+<div class="todo-acts"><button class="btn mini" data-copy="{nudge_attr}">Copy a reminder</button>
+<a class="btn mini" href="{person_url(owner_name)}">Open {esc(owner_name.split()[0])}</a></div></div>""")
+
+    needs_html = f'<div class="card todo">{"".join(needs)}</div>' if needs else ""
+
+    # ---- latest meeting, drawn as its ribbon ----
+    latest = done[0] if done else None
+    feature = ""
+    if latest:
+        try:
+            decisions = json.loads(latest["decisions"] or "[]")
+        except ValueError:
+            decisions = []
+        n_open = open_count(latest["id"])
+        n_mine = len([a for a in acts if a["meeting_id"] == latest["id"] and is_mine(a["owner"])])
+        fresh = (latest["created"] or "")[:10] >= (today - datetime.timedelta(days=1)).isoformat()
+        right = "".join(f'<div class="dl"><b>Decided</b>{decorate(d, [])}</div>' for d in decisions[:2])
+        if n_open:
+            right += (f'<div class="dl"><b>Open</b>{n_open} action item{"s" if n_open != 1 else ""}, '
+                      f'{"none" if not n_mine else n_mine} of them yours.</div>')
+        feature = f"""<div class="card feat{'' if right else ' solo'}">
+<div class="l"><div class="when">Latest, {long_date(latest['held_on'] or latest['created'])}, {fmt_minutes(latest['duration'])}</div>
+<h3><a href="/meeting/{latest['id']}">{esc(latest['title'] or latest['source_name'])}</a></h3>
+{speaker_ribbon(latest['id'], 'big' + (' draw' if fresh else ''))}
+<div class="rlegend">{ribbon_legend(latest['id'])}</div>
+<p class="lede">{esc(latest['headline'] or summary_snippet(latest, 200))}</p>
+<div><a class="btn primary" href="/meeting/{latest['id']}">Read the brief</a></div></div>
+{f'<div class="r">{right}</div>' if right else ''}
+</div>"""
+
+    # ---- older meetings: rows whose ribbons show their shape ----
+    groups = {}
+    for m in done[1:]:
+        ws = week_start(m["held_on"] or m["created"])
+        groups.setdefault(ws, []).append(m)
+    rows = []
+    for ws in sorted([g for g in groups if g], reverse=True):
+        rows.append(f'<div class="wk">{week_label(ws.isoformat())}</div>')
+        for m in groups[ws]:
+            n = open_count(m["id"])
+            rows.append(
+                f'<a class="li" href="/meeting/{m["id"]}"><div class="t">{esc(m["title"] or m["source_name"])}'
+                f'<small>{esc(summary_snippet(m, 110))}</small></div>'
+                f'<span class="hide">{speaker_ribbon(m["id"])}</span>'
+                f'<span class="meta">{f"<span class=\'chip\'>{n} open</span> " if n else ""}'
+                f'{day_label(m["held_on"] or m["created"])}</span></a>')
+    list_html = f'<div class="card mlist">{"".join(rows)}</div>' if rows else ""
 
     queue_html = ""
-    if inbox_names:
-        current = store.one("select title, source_name from meetings where status='working' order by id desc limit 1")
-        waiters = "".join(f"<div class='act'><span class='chip'>queued</span><span>{esc(n)}</span></div>"
-                          for n in inbox_names[:6])
-        note = (f"Waiting for <b>{esc(current['title'] or current['source_name'])}</b> to finish"
-                if current else "The next one starts shortly")
-        queue_html = (f"<div class='card'><h3>Queue</h3><p class='sub' style='margin:0 0 8px'>"
-                      f"Recordings process one at a time — {note}.</p>{waiters}</div>")
+    working = next((m for m in meetings if m["status"] == "working"), None)
+    if inbox_names or working:
+        current = (f"Processing <b>{esc(working['title'] or working['source_name'])}</b>"
+                   if working else "The next recording starts shortly")
+        more = f", {len(inbox_names)} more waiting" if inbox_names else ""
+        queue_html = f'<div class="queuebar"><span class="dot"></span>{current}{more}</div>'
 
-    lead = (f"{n_week} meeting{'s' if n_week != 1 else ''} this week · {fmt_minutes(talk)} captured · "
-            f"{open_n} open action item{'s' if open_n != 1 else ''}"
-            f" ({overdue_n} overdue)" if overdue_n else
-            f"{n_week} meeting{'s' if n_week != 1 else ''} this week · {fmt_minutes(talk)} captured · "
-            f"{open_n} open action item{'s' if open_n != 1 else ''}")
-    body = notice + f"""
-<div class="hero"><div>
-<h1>{greeting()}, Prateek</h1>
-<div class="lead">{lead}</div></div>
-<a class="btn" href="/ask">✦ Ask about your meetings</a></div>
-<div class="tiles">
-  <div class="tile"><div class="l">Meetings this week</div><div class="n">{n_week}</div></div>
-  <div class="tile"><div class="l">Open action items</div><div class="n">{open_n}{f' <em>{overdue_n} overdue</em>' if overdue_n else ''}</div></div>
-  <div class="tile"><div class="l">Talk time captured</div><div class="n">{fmt_minutes(talk)}</div></div>
-</div>
-{attn_html}
-{queue_html}
-{''.join(sections)}
-{topics_html}"""
-    return page_shell(body, nav="home", title="Home")
+    person = store.user_by_id(user_id)
+    first = ((person or {}).get("name") or "").split(" ")[0]
+    hello = f"{greeting()}, {esc(first)}" if first else greeting()
+    words = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"]
+    n_word = words[n_week] if n_week < len(words) else str(n_week)
+    lead = f"{n_word} meeting{'s' if n_week != 1 else ''} this week."
+    if needs:
+        lead += f" {words[len(needs)]} thing{'s are' if len(needs) != 1 else ' is'} waiting for you."
+    else:
+        lead += " Nothing is waiting for you."
+    body = f"""{notice}
+<div class="hero"><div><h1>{hello}</h1><div class="lead">{lead}</div></div></div>
+{queue_html}{needs_html}{feature}{list_html}"""
+    return page_shell(body, nav="home", title="Today")
 
 
-def page_tasks(f="open"):
+def page_tasks(f="mine"):
     actions = store.open_actions()
-    groups, done_rows = {}, []
-    for a in actions:
-        if a["done"]:
-            done_rows.append(a)
+    open_all = [a for a in actions if not a["done"]]
+    done_all = [a for a in actions if a["done"]]
+    mine = [a for a in open_all if is_mine(a["owner"])]
+    waiting = [a for a in open_all if not is_mine(a["owner"])]
+    overdue = [a for a in open_all if a["overdue"]]
+    dismissed = store.one(
+        "select count(*) c from action_items a join meetings m on m.id=a.meeting_id"
+        " where m.user_id=? and a.dismissed=1", (_uid(),))["c"]
+
+    if f == "open":
+        f = "mine"
+    if f == "waiting":
+        items, empty_title = waiting, "Nothing waiting on anyone"
+    elif f == "done":
+        items, empty_title = done_all, "Nothing done yet"
+    elif f == "all":
+        items, empty_title = open_all, "Nothing open"
+    elif f == "overdue":
+        items, empty_title = overdue, "Nothing overdue"
+    else:
+        f = "mine"
+        items, empty_title = mine, "You are clear"
+
+    def task_row(a):
+        owner_name = (a["owner"] or "").strip()
+        mine_task = is_mine(owner_name)
+        due = ""
+        if a["due"]:
+            due = f"<span class='chip {'bad' if a['overdue'] else ''}'>due {short_date(a['due'])}</span>"
+        owner = ""
+        if owner_name and not mine_task:
+            owner = (f"<button class='ownerchip' data-owner=\"{esc(owner_name)}\" title='Click to rename'>"
+                     f"{avatar(owner_name, 'sm')} {esc(owner_name)}</button>")
+        due_input = dismiss_btn = ""
+        if not a["done"]:
+            due_input = (f"<input class='dueinput' type='date' value='{esc(a['due'])}'"
+                         f" data-act-due='{a['id']}' title='Set a due date' aria-label='Due date'>")
+            dismiss_btn = (f"<button class='notask' data-dismiss='{a['id']}'"
+                           f" title='Remove this from tasks for good'>Not a task</button>")
+        strike = " strike" if a["done"] else ""
+        meta = f"<span class='taskmeta'>{owner}</span>" if owner else ""
+        return (f"<div class='task{' done' if a['done'] else ''}'>"
+                f"<button class='cbx {'on' if a['done'] else ''}' data-act='{a['id']}'"
+                f" aria-label='{'Reopen' if a['done'] else 'Mark done'}'>{'✓' if a['done'] else ''}</button>"
+                f"<div class='tt'><span class='tasktext{strike}'>{decorate(a['task'], [owner_name] if owner_name else [])}</span>"
+                f"{meta}</div>"
+                f"<div class='taskright'>{due}{due_input}{dismiss_btn}</div></div>")
+
+    buckets = {}
+    for a in items:
+        key, label = due_bucket(a)
+        buckets.setdefault((key, label), []).append(a)
+    order = ["overdue", "today", "week", "later", "none", "done"]
+    sections = []
+    for key in order:
+        match = next((k for k in buckets if k[0] == key), None)
+        if not match:
             continue
-        key = (a["owner"] or "").strip().lower() or "(no owner)"
-        g = groups.setdefault(key, {"name": (a["owner"] or "(no owner)").strip(), "items": []})
-        g["items"].append(a)
-    filters = [("open", "Open"), ("overdue", "Overdue"), ("all", "Everything"), ("done", "Done")]
-    chips = "".join(f"<a class='chip {'on' if k == f else ''}' href='/tasks?f={k}'>{label}</a> " for k, label in filters)
+        group = sorted(buckets[match], key=lambda a: (a["due"] or "9999-99-99", a["id"]))
+        label = match[1]
+        # Within a bucket, gather tasks under the meeting they came from, newest meeting first.
+        by_meeting = {}
+        for a in group:
+            by_meeting.setdefault(a["meeting_id"], []).append(a)
+        def meeting_when(mid_):
+            first_ = by_meeting[mid_][0]
+            return (first_.get("held_on") or first_.get("created") or "")
+        rows = []
+        for mid_ in sorted(by_meeting, key=lambda k: (meeting_when(k), k), reverse=True):
+            head = by_meeting[mid_][0]
+            rows.append(f"<a class='mgroup' href='/meeting/{mid_}'>{esc(head['title'] or head['source_name'])}"
+                        f"<span>{short_date(meeting_when(mid_))}</span></a>")
+            rows.extend(task_row(a) for a in by_meeting[mid_])
+        sections.append(f"<div class='wk{" hot" if key == "overdue" else ""}'>{esc(label)}</div>{''.join(rows)}")
 
-    secs = []
-    for key in sorted(groups, key=lambda k: (k == "(no owner)", k)):
-        items = sorted(groups[key]["items"], key=lambda a: (not a["overdue"], a["due"] or "9999-99-99"))
-        if f == "overdue":
-            items = [a for a in items if a["overdue"]]
-        if not items:
-            continue
-        rows_html = []
-        for a in items:
-            due = (f"<span class='chip bad'>due {esc(a['due'])}</span>" if a["overdue"]
-                   else f"<span class='chip'>due {esc(a['due'])}</span>" if a["due"] else "")
-            src = (f"<a class='src' href='/meeting/{a['meeting_id']}' title=\"{esc(a['title'] or a['source_name'])}\">"
-                   f"▦ {esc(a['title'] or a['source_name'])}</a>")
-            rows_html.append(
-                f"<div class='trow-task'><span class='cbx' data-act='{a['id']}'></span>"
-                f"<span class='body'>{decorate(a['task'], [groups[key]['name']])} {due}</span>{src}</div>")
-        secs.append(f"<div class='card'><div class='owner-head'>"
-                    f"<span class='owner' data-owner=\"{esc(groups[key]['name'])}\" title='Click to rename'>"
-                    f"{avatar(groups[key]['name'], 'lg')}<span>{esc(groups[key]['name'])}</span></span>"
-                    f"<span class='chip'>{len(items)} open</span></div>{''.join(rows_html)}</div>")
+    tabs = [("mine", f"Mine · {len(mine)}"), ("waiting", f"Waiting on others · {len(waiting)}"),
+            ("done", f"Done · {len(done_all)}"), ("overdue", f"Overdue · {len(overdue)}")]
+    chips = "".join(
+        f"<a class='segbtn {'on' if k == f else ''}' href='/tasks?f={k}'>{esc(label)}</a>"
+        for k, label in tabs)
+    if not sections:
+        sections.append(empty_state("✓", empty_title,
+                                    "Drop a recording in the Inbox and Huddle will find the actions."))
 
-    if f != "done" and not secs:
-        secs.append(empty_state("✓", "Nothing open",
-                                "Drop a recording in the Inbox and Huddle will find the actions."))
-
-    done_html = ""
-    if f in ("done", "all") and done_rows:
-        rows_html = "".join(
-            f"<div class='trow-task'><span class='cbx on' data-act='{a['id']}'>✓</span>"
-            f"<span class='body strike'>{esc(a['task'])}</span>"
-            f"<a class='src' href='/meeting/{a['meeting_id']}'>▦ {esc(a['title'] or a['source_name'])}</a></div>"
-            for a in done_rows[-60:])
-        done_html = f"<div class='card'><h3>Done</h3>{rows_html}</div>"
-
-    body = (f"<div class='pagehead'><h1>Tasks</h1>"
-            f"<div class='actions'><form method='post' action='/digest'>"
-            f"<button class='btn primary'>Write this week's digest</button></form></div></div>"
-            f"<div class='row' style='margin:2px 0 8px'>{chips}</div>"
-            + "".join(secs) + done_html)
+    digest = ""
+    if _uid() == store.owner_id():
+        digest = ("<form method='post' action='/digest' style='margin:0'>"
+                  "<button class='btn'>Write this week's digest</button></form>")
+    body = (f"<div class='mhead'><div><h1>Tasks</h1>"
+            f"<div class='sub'>{len(mine)} yours, {len(waiting)} waiting on others"
+            f"{f', {dismissed} dismissed' if dismissed else ''}.</div></div>{digest}</div>"
+            f"<div class='seg tabs' style='margin:14px 0'>{chips}</div>"
+            f"<div class='card mlist'>{''.join(sections)}</div>")
     return page_shell(body, nav="tasks", title="Tasks")
-
 
 
 
@@ -416,11 +871,12 @@ def ask_search(q, limit=30):
     if not kws:
         return []
     clauses = " or ".join(["l.text like ?"] * len(kws))
+    user_id = _uid()
     rows = store.all_rows(
         f"select m.id, m.title, l.start, l.text from transcript_lines l"
         f" join meetings m on m.id = l.meeting_id"
-        f" where ({clauses}) and m.status='done' order by m.id desc limit 400",
-        tuple(f"%{k}%" for k in kws))
+        f" where ({clauses}) and m.status='done' and m.user_id=? order by m.id desc limit 400",
+        tuple(f"%{k}%" for k in kws) + (user_id,))
     scored = []
     for r in rows:
         low = r["text"].lower()
@@ -430,71 +886,273 @@ def ask_search(q, limit=30):
     return [r for _, r in scored[:limit]]
 
 
+def _keyword_excerpts(q):
+    """Last-resort retrieval when the semantic index is not available."""
+    rows = ask_search(q)
+    excerpts, seen_mids = [], set()
+    for r in rows:
+        title = r["title"] or "Meeting"
+        if r["id"] in seen_mids:
+            group = next((e for e in excerpts if e["mid"] == r["id"]), None)
+            if group and len(group["lines"]) < 4:
+                group["lines"].append(f"[{transcribe.format_ts(r['start'])}] {r['text']}")
+            continue
+        seen_mids.add(r["id"])
+        if len(excerpts) >= 3:
+            break
+        excerpts.append({"mid": r["id"], "title": title,
+                         "lines": [f"[{transcribe.format_ts(r['start'])}] {r['text']}"]})
+    blocks = [f"=== {e['title']} ===\n" + "\n".join(e["lines"]) for e in excerpts]
+    return blocks, excerpts
+
+
+def _title_index(user_id):
+    out = {}
+    for r in store.all_rows(
+            "select id, title from meetings where user_id=? and status='done'", (user_id,)):
+        title = re.sub(r"\s+", " ", (r["title"] or "").strip()).lower()
+        if title:
+            out[title] = r["id"]
+    return out
+
+
+def _lookup_title(raw, index):
+    title = re.sub(r"\s+", " ", html.unescape(raw or "").strip()).lower()
+    title = title.replace("–", "-").replace("—", "-")
+    if not title:
+        return None
+    if title in index:
+        return index[title]
+    if len(title) < 8:
+        return None
+    matches = []
+    for known, mid in index.items():
+        known = known.replace("–", "-").replace("—", "-")
+        if title in known or known in title:
+            matches.append(mid)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _ts_seconds(text):
+    mo = re.search(r"(\d{1,2}):(\d{2}):(\d{2})", text or "")
+    if not mo:
+        return None
+    return int(mo.group(1)) * 3600 + int(mo.group(2)) * 60 + int(mo.group(3))
+
+
+def _answer_html(text, index, default_mid=None):
+    """Render prose with numbered citations. Returns (html, sources)."""
+    stamp = r"\d{1,2}:\d{2}:\d{2}(?:\s*[;–—-]\s*\d{1,2}:\d{2}:\d{2})*"
+    sources = []
+    seen = {}
+
+    def add_source(mid, title, tail):
+        key = (mid, (tail or "").strip())
+        if key in seen:
+            return seen[key]
+        n = len(sources) + 1
+        sources.append({"n": n, "meeting_id": mid, "title": title,
+                        "ts": (tail or "").strip(), "sec": _ts_seconds(tail)})
+        seen[key] = n
+        return n
+
+    out = []
+    for part in re.split(r"(\[[^\[\]]{2,160}\])", text or ""):
+        if len(part) > 2 and part.startswith("[") and part.endswith("]"):
+            inner = html.unescape(part[1:-1]).strip()
+            mo = re.match(rf"^(.*?)(?:,\s*({stamp}))?$", inner, re.S)
+            title = (mo.group(1) if mo else inner).strip()
+            tail = ((mo.group(2) or "") if mo else "").strip()
+            mid = _lookup_title(title, index)
+            if not mid and re.fullmatch(rf"[\d:;,\s–—-]+", inner) and default_mid:
+                mid, title, tail = default_mid, "", inner
+            if mid:
+                n = add_source(mid, title, tail)
+                sec = _ts_seconds(tail)
+                href = f"/meeting/{mid}" + (f"?t={sec}" if sec is not None else "")
+                out.append(f"<sup class='c'><a href='{href}' title='Open source'>{n}</a></sup>")
+                continue
+        out.append(decorate(part))
+    return "".join(out), sources
+
+
+def sources_html(sources):
+    if not sources:
+        return ""
+    rows = []
+    for s in sources:
+        mid = s["meeting_id"]
+        title = s.get("title") or ""
+        if not title:
+            row = store.one("select title from meetings where id=?", (mid,))
+            title = (row or {}).get("title") or "Meeting"
+        quote = ""
+        if s.get("sec") is not None:
+            line = store.one(
+                "select text from transcript_lines where meeting_id=? and start<=?"
+                " order by start desc limit 1", (mid, s["sec"]))
+            quote = (line or {}).get("text") or ""
+        if not quote:
+            row = store.one("select headline, summary from meetings where id=?", (mid,))
+            quote = plain((row or {}).get("headline") or (row or {}).get("summary") or "")[:110]
+        play = ""
+        if s.get("sec") is not None and WATCHER.recording_path(mid):
+            play = (f"<button class='mini' data-play-mid='{mid}' data-play-t='{s['sec']}'"
+                    f" title='Play this moment'>▶</button>")
+        ts = f" · <span class='mono'>{esc(s['ts'])}</span>" if s.get("ts") else ""
+        rows.append(f"<div class='src'><span class='n'>{s['n']}</span>"
+                    f"<div><b>{esc(title)}{ts}</b><q>{esc(quote[:120])}</q></div>{play}</div>")
+    return f"<div class='srcs'>{''.join(rows)}</div>"
+
+
+def _sources_note(sources):
+    meetings = {x.get("meeting_id") for x in sources if x.get("meeting_id")}
+    moments = len([x for x in sources if x.get("sec") is not None])
+    if not meetings:
+        return ""
+    text = f"From {len(meetings)} meeting{'s' if len(meetings) != 1 else ''}"
+    if moments:
+        text += f", {moments} moment{'s' if moments != 1 else ''} you can play"
+    return text + "."
+
+
 def page_ask(qs):
     q = (qs.get("q", [""])[0] or "").strip()
+    scope = (qs.get("scope", ["all"])[0] or "all").strip()
+    history = []
+    for h in store.recent_questions(_uid(), 20):  # near-duplicates read as clutter
+        key = re.sub(r"[^a-z0-9 ]", "", h.lower()).strip()
+        key = re.sub(r"\bprovided?\b", "give", key)
+        for n in my_names():
+            key = re.sub(rf"\bto {re.escape(n)}\b", "", key)
+        key = re.sub(r"\b(during the interview|me)\b", "", key)
+        key = " ".join(key.split())
+        if key and all(k != key for k, _ in history):
+            history.append((key, h))
+    history = [h for _, h in history][:6]
     suggestions = [
         "What did we decide about the SOW?",
         "Who owns the onboarding work?",
         "What risks were raised this week?",
         "Summarise the last interview",
     ]
+
     if not q:
         sug = "".join(f"<a href='/ask?q={urllib.parse.quote(s)}'>{esc(s)}</a>" for s in suggestions)
+        recent = ""
+        if history:
+            recent = ("<div class='recent'><b>Recent</b>" + "".join(
+                f"<a class='chip' href='/ask?q={urllib.parse.quote(h)}'>{esc(h)}</a>"
+                for h in history) + "</div>")
         body = (f"<div class='askhero'><h1>Ask Huddle</h1>"
-                f"<p class='sub'>Answers come only from your transcripts, with citations. "
-                f"Nothing leaves this computer.</p><div class='sugg'>{sug}</div></div>"
-                f"<form action='/ask' method='get' class='askbar' style='margin-top:22px'>"
+                f"<p class='sub'>Answers come only from your meetings, with numbered sources. "
+                f"Search understands meaning, not just exact words.</p>"
+                f"<form action='/ask' method='get' class='qbox card'>"
                 f"<input type='search' name='q' placeholder='Ask about any meeting…' autofocus>"
-                f"<button class='pbtn' type='submit' title='Ask'>↑</button></form>")
+                f"<button class='pbtn' type='submit' title='Ask'>↑</button></form>"
+                f"<div class='sugg'>{sug}</div>{recent}</div>")
         return page_shell(body, nav="ask", title="Ask Huddle")
 
-    chat = [f"<div class='bubble q'>{esc(q)}</div>"]
-    if not summarize.ollama_ok(WATCHER.llm_model):
-        chat.append("<div class='bubble a'>Ollama is not answering right now, so Huddle cannot answer. Start Ollama and ask again.</div>")
+    store.add_question(q, _uid())
+    filters = retrieval.parse_filters(q, _uid())
+    person = filters.get("person")
+    scopes = [("all", "All meetings"), ("interview", "Interviews"), ("30d", "Last 30 days")]
+    if person:
+        scopes.append((f"person:{person}", f"With {person}"))
+
+    def scope_href(key):
+        params = {"q": q}
+        if key != "all":
+            params["scope"] = key
+        return "/ask?" + urllib.parse.urlencode(params)
+    scope_html = "".join(
+        f"<a class='scope{' on' if key == scope else ''}' href='{esc(scope_href(key))}'>{esc(label)}</a>"
+        for key, label in scopes)
+
+    def hist_href(text):
+        return "/ask?" + urllib.parse.urlencode({"q": text})
+    hist_html = "".join(
+        f"<a href='{esc(hist_href(h))}' class='{'on' if h == q else ''}'>{esc(h)}</a>"
+        for h in history)
+
+    chat = []
+    result, excerpts, source_hits, note = None, [], [], ""
+    try:
+        result = retrieval.search(q, _uid(), scope=scope)
+        excerpts = result.get("excerpts") or []
+    except Exception as exc:  # noqa: BLE001
+        log.warning("semantic search failed, using keyword fallback: %s", exc)
+    if not excerpts and not summarize.llm_ready():
+        chat.append("<div class='bubble a'>The OpenCode service is not reachable right now, "
+                    "so Huddle cannot write an answer. Start OpenCode and ask again.</div>")
     else:
-        rows = ask_search(q)
-        excerpts, seen_mids = [], set()
-        for r in rows:
-            title = r["title"] or "Meeting"
-            if r["id"] in seen_mids:
-                group = next((e for e in excerpts if e["mid"] == r["id"]), None)
-                if group and len(group["lines"]) < 4:
-                    group["lines"].append(f"[{transcribe.format_ts(r['start'])}] {r['text']}")
-                continue
-            seen_mids.add(r["id"])
-            if len(excerpts) >= 3:
-                break
-            excerpts.append({"mid": r["id"], "title": title,
-                             "lines": [f"[{transcribe.format_ts(r['start'])}] {r['text']}"]})
         if not excerpts:
-            chat.append("<div class='bubble a'>No transcript mentions that. Try another wording, or use Search.</div>")
+            blocks, fallback = _keyword_excerpts(q)
+            excerpts = blocks
+            source_hits = [{"meeting_id": e["mid"], "title": e["title"]} for e in fallback]
+            if blocks:
+                note = "The semantic index was not ready, so this answer used keyword search."
         else:
-            blocks = [f"=== {e['title']} ===\n" + "\n".join(e["lines"]) for e in excerpts]
+            seen = set()
+            for hit in result.get("hits") or []:
+                if hit["meeting_id"] not in seen:
+                    seen.add(hit["meeting_id"])
+                    source_hits.append(hit)
+            if result.get("scope") == "strict":
+                note = "No meeting matched that scope."
+            elif result.get("relaxed"):
+                note = "No meeting matched that date or person filter, so I searched the whole library."
+
+        if not excerpts:
+            extra = " within that scope" if scope != "all" else ""
+            chat.append(f"<div class='bubble a'>I could not find anything about that in your meetings{extra}. "
+                        "Try different wording, remove the scope, or use Search.</div>")
+        else:
             try:
-                ans = summarize.answer(q, blocks, WATCHER.llm_model)
+                ans = summarize.answer(q, excerpts, ((store.user_by_id(_uid()) or {}).get("name") or ""))
             except Exception as exc:  # noqa: BLE001
                 ans = f"The model call failed: {exc}"
             if not (ans or "").strip():
                 ans = "The model returned an empty answer. Try rephrasing the question."
-            text = decorate(ans)
-            title_to_mid = {e["title"]: e["mid"] for e in excerpts}
+            index = _title_index(_uid())
+            source_ids = {h["meeting_id"] for h in source_hits}
+            default_mid = next(iter(source_ids)) if len(source_ids) == 1 else None
+            text, sources = _answer_html(ans, index, default_mid)
+            if not sources:
+                srcs = []
+                for i, h in enumerate({h["meeting_id"]: h for h in source_hits}.values()):
+                    sec = int(h["start_ts"]) if h.get("start_ts") else None
+                    srcs.append({"n": i + 1, "meeting_id": h["meeting_id"], "title": h["title"],
+                                 "ts": transcribe.format_ts(sec) if sec is not None else "",
+                                 "sec": sec})
+                sources = srcs[:3]
+            meta = ""
+            if result and result.get("indexed"):
+                meta = (f"<div class='sub' style='margin-top:10px'>"
+                        f"{esc(note) + ' ' if note else ''}"
+                        f"{_sources_note(sources)}</div>")
+            elif note:
+                meta = f"<div class='sub' style='margin-top:10px'>{esc(note)}</div>"
+            chat.append(f"<div class='card ans'>{text}{sources_html(sources)}{meta}</div>")
 
-            def cite(mo):
-                title, ts = mo.group(1), mo.group(2)
-                mid = title_to_mid.get(html.unescape(title))
-                if not mid:
-                    return mo.group(0)
-                return f"<a class='cite' href='/meeting/{mid}'>▦ {title}, {ts}</a>"
-            text = re.sub(r"\[([^,\]]+), (\d{2}:\d{2}:\d{2})\]", cite, text)
-            cites = "".join(f"<a class='cite' href='/meeting/{e['mid']}'>▦ {esc(e['title'])}</a>"
-                            for e in excerpts)
-            chat.append(f"<div class='bubble a'>{text}<div class='cites'>{cites}</div></div>")
-
-    body = (f"<div class='pagehead'><h1>Ask Huddle</h1></div>"
-            f"<div class='chat'>{''.join(chat)}</div>"
-            f"<form action='/ask' method='get' class='askbar'>"
-            f"<input type='search' name='q' placeholder='Ask a follow-up…' value=\"{esc(q)}\">"
-            f"<button class='pbtn' type='submit' title='Ask'>↑</button></form>")
+    follow = [
+        f"<a class='chip' href='{esc(hist_href('What questions were asked?'))}'>What did they ask about?</a>",
+        f"<a class='chip' href='{esc(hist_href('What did I commit to?'))}'>What did I commit to?</a>",
+    ]
+    if person:
+        follow.append(f"<a class='chip' href='{person_url(person)}'>Prep for {esc(person)}</a>")
+    body = f"""
+<div class="askg">
+ <aside class="hist"><b>Recent questions</b>{hist_html}</aside>
+ <div class="askmain">
+  <form action="/ask" method="get" class="card qbox">
+   <input type="search" name="q" value="{esc(q)}" aria-label="Question">
+   <button class="pbtn" type="submit" title="Ask">↑</button></form>
+  <div class="scope">{scope_html}</div>
+  {''.join(chat)}
+  <div class="follow">{''.join(follow)}</div>
+ </div>
+</div>"""
     return page_shell(body, nav="ask", title="Ask Huddle")
 
 
@@ -529,15 +1187,15 @@ def page_search(qs):
 
 
 def page_meeting(mid):
-    m = store.one("select * from meetings where id=?", (mid,))
+    m = store.one("select * from meetings where id=? and user_id=?", (mid, _uid()))
     if not m:
         return page_shell("<div class='empty'><b>That meeting is gone.</b></div>", nav="home", title="Meeting")
-    acts = store.all_rows("select * from action_items where meeting_id=? order by position", (mid,))
+    acts = store.all_rows("select * from action_items where meeting_id=? and dismissed=0 order by position", (mid,))
     lines = store.all_rows("select * from transcript_lines where meeting_id=? order by position", (mid,))
     events = store.all_rows("select * from events where meeting_id=? order by id", (mid,))
-    decisions = json.loads(m["decisions"])
-    questions = json.loads(m["open_questions"])
-    topics = json.loads(m["topics"])
+    decisions = json.loads(m["decisions"] or "[]")
+    questions = json.loads(m["open_questions"] or "[]")
+    topics = json.loads(m["topics"] or "[]")
     insights = json.loads(m["insights"]) if m["insights"] else []
     notes = json.loads(m["detailed_notes"]) if m["detailed_notes"] else []
     profiles = json.loads(m["speaker_profiles"]) if m["speaker_profiles"] else []
@@ -546,8 +1204,8 @@ def page_meeting(mid):
     topic_list = [t for t in store.get_setting("topics", "").split(",") if t.strip()]
     people = people_for(mid)
     can_play = WATCHER.recording_path(mid) is not None
+    open_acts = [a for a in acts if not a["done"]]
 
-    # talk time
     talk = {}
     for l in lines:
         if l["speaker"]:
@@ -590,7 +1248,7 @@ def page_meeting(mid):
         text = esc(l["text"])
         for topic in topic_list:
             text = re.sub(rf"\b({re.escape(topic.strip())})\b", r"<mark>\1</mark>", text, flags=re.I)
-        tools = ("<span class='tools'><button class='clipbtn' title='Clip from here'>✂</button>"
+        tools = ("<span class='tools'><button class='clipbtn' title='Cut a clip: click ✂ on the first line, then on the last'>✂</button>"
                  "<button class='copybtn' title='Copy line'>¶</button></span>") if can_play else ""
         return (f"<div class='trow' data-start='{l['start']:.2f}'>"
                 f"<span class='ts'>{esc(transcribe.format_ts(l['start']))}</span>{chip}"
@@ -599,14 +1257,17 @@ def page_meeting(mid):
     if not transcript_html and m["transcript_text"]:
         transcript_html = f"<pre class='transcript'>{esc(m['transcript_text'])}</pre>"
 
-    meta_bits = [esc(m["created"][:16]).replace(" ", ", ")]
+    when = long_date(m.get("held_on") or m["created"])
+    meta_bits = [esc(when) if (m.get("held_on") or "").strip()
+                 else f"<span title='Processed {esc(m['created'][:16])}. Set the real date under Details.'>{esc(when)}</span>"]
     if m["duration"]:
-        meta_bits.append(f"{int(m['duration']//60)} min")
-    if m["language"]:
+        meta_bits.append(f"{int(m['duration']//60)} minutes")
+    if m["language"] and (m["language"] or "").lower() != "en":
         meta_bits.append(esc(lang_name(m["language"])))
-    if m["speakers"]:
-        meta_bits.append(f"{m['speakers']} speakers")
-    meta_html = "<span class='sep'></span>".join(f"<span>{b}</span>" for b in meta_bits)
+    style_now = (m.get("summary_style") or "").strip()
+    if style_now:
+        meta_bits.append(esc(summarize.STYLE_LABELS.get(style_now, style_now).lower()))
+    meta_html = ", ".join(meta_bits)
     topics_html = "".join(f"<span class='chip'>{esc(t)}</span>" for t in topics)
 
     clips = WATCHER.clips_for(mid)
@@ -616,63 +1277,110 @@ def page_meeting(mid):
             f"<audio controls preload='none' src='/clip/{esc(m['folder'])}/{esc(c)}'></audio> "
             f"<small class='muted'>{esc(c)}</small>" for c in clips) + "</div>")
 
-    if m["status"] in ("working", "queued", "error"):
-        timeline = "".join(
-            f"<div class='evline'><span>{esc(e['created'][11:16])}</span><span>{esc(e['text'])}</span></div>"
-            for e in events[-6:])
-        left = (f"<div class='pane'><h3>Processing — {esc(m['detail'] or m['status'])}</h3>"
-                + ("<div class='sk' style='width:90%'></div><div class='sk' style='width:70%'></div>"
-                   "<div class='sk' style='width:80%'></div><div class='sk' style='width:55%'></div>"
-                   if m["status"] == "working" else "")
-                + (f"<div class='notice'>{esc(m['error'])}</div>" if m["error"] else "")
-                + (f"<form method='post' action='/meeting/{mid}/retry' style='margin:10px 0'>"
-                   f"<button class='btn primary'>Retry this recording</button></form>" if m["status"] == "error" else "")
-                + f"<div class='evs'>{timeline}</div></div>")
-        right_head = "<h3>Transcript</h3>"
-        tr_class = "tr"
+    if (m.get("held_on") or "").strip():
+        held_val = esc(m["held_on"][:10])
     else:
-        act_html = "".join(
-            f"<div class='act'><span class='cbx {'on' if a['done'] else ''}' data-act='{a['id']}'>{'✓' if a['done'] else ''}</span>"
-            f"<span class='atask'><span class=\"{'strike' if a['done'] else ''}\">{decorate(a['task'], people)}</span>"
-            + (f"<span class='ameta'>{avatar(a['owner'])} {esc(a['owner'])}</span>" if a["owner"] else "")
-            + (f"<span class='chip'>due {esc(a['due'])}</span>" if a["due"] else "")
-            + "</span></div>" for a in acts) or "<p class='sub'>No action items were found.</p>"
+        held_val = ""
+    style_opts = "<option value=''>Same as Settings</option>" + "".join(
+        f"<option value='{k}'{' selected' if k == style_now else ''}>{esc(label)}</option>"
+        for k, label in summarize.STYLE_LABELS.items())
+    record_html = (
+        f"<div class='pane'><h3>Record</h3>"
+        f"<form method='post' action='/meeting/{mid}/held' class='row'>"
+        f"<label class='field' for='held_on'>Date it was held</label>"
+        f"<input id='held_on' type='date' name='held_on' value='{held_val}'>"
+        f"<button class='btn mini'>Save date</button></form>"
+        f"<form method='post' action='/meeting/{mid}/style' class='row' style='margin-top:10px'>"
+        f"<label class='field' for='mstyle'>Summary template</label>"
+        f"<select id='mstyle' name='style' class='wide'>{style_opts}</select>"
+        f"<button class='btn mini' name='run' value=''>Save</button>"
+        f"<button class='btn mini' name='run' value='1'>Save and re-summarize</button></form></div>")
 
-        notes_html = ""
-        if notes:
-            items = "".join(f"<li>{decorate(n, people)}</li>" for n in notes)
-            if len(notes) > 8:
-                notes_html = (f"<div class='pane'><h3>Detailed notes</h3><details class='more'>"
-                              f"<summary>Show all {len(notes)} points discussed</summary>"
-                              f"<ul class='notes' style='margin-top:10px'>{items}</ul></details></div>")
-            else:
-                notes_html = f"<div class='pane'><h3>Detailed notes</h3><ul class='notes'>{items}</ul></div>"
+    series = store.series_for_meeting(mid)
+    all_series = store.all_series()
+    series_chips = "".join(
+        f"<span class='chip series'>{esc(s['name'])}"
+        f"<form method='post' action='/meeting/{mid}/series/{s['id']}/remove' style='display:inline;margin:0'>"
+        f"<button class='chipx' title='Remove from series'>×</button></form></span>" for s in series)
+    series_opts = "".join(f"<option value='{esc(s['name'])}'>" for s in all_series)
+    series_html = (f"<div class='pane'><h3>Series</h3>"
+                   f"<div class='row'>{series_chips or '<span class=sub>Not linked to a series.</span>'}</div>"
+                   f"<form method='post' action='/meeting/{mid}/series' class='row' style='margin-top:10px'>"
+                   f"<input name='name' list='seriesopts' class='wide' placeholder='Interview loop, weekly 1:1…'>"
+                   f"<datalist id='seriesopts'>{series_opts}</datalist>"
+                   f"<button class='btn mini'>Add to series</button></form>"
+                   f"<p class='sub' style='margin:8px 0 0'>Link related conversations — an interview loop, a recurring 1:1, a project.</p></div>")
 
-        events_html = ""
-        if events:
-            ev = "".join(f"<div class='evline'><span>{esc(e['created'][11:16])}</span>"
-                         f"<span>{esc(e['text'])}</span></div>" for e in events)
-            events_html = (f"<div class='pane'><details class='more'><summary>Processing history</summary>"
-                           f"<div class='evs' style='margin-top:10px'>{ev}</div></details></div>")
+    suggestions = json.loads(m["speaker_suggestions"] or "[]") if m["speaker_suggestions"] else []
+    labels = {l["speaker"] for l in lines}
+    suggestions = [s for s in suggestions if s.get("speaker") in labels]
+    banner = ""
+    first_sug = None
+    if m["status"] == "done" and suggestions:
+        first_sug = suggestions[0]
+        start = store.one("select start from transcript_lines where meeting_id=? and speaker=?"
+                          " order by position limit 1", (mid, first_sug.get("speaker"))) or {"start": 0}
+        hear = (f"<button class='btn mini' data-hear-mid='{mid}' data-hear-t='{float(start['start'] or 0):.2f}'>▶ Hear them</button>"
+                if can_play else "")
+        q = heard_quote(mid, first_sug.get("speaker"), first_sug.get("name"))
+        evidence = (f"Probably {esc(first_sug.get('name'))}. Someone says “{esc(q[0])}”." if q
+                    else f"Probably {esc(first_sug.get('name'))}.")
+        banner = (f"<div class='namebanner'>{avatar(first_sug.get('speaker'), 'lg')}"
+                  f"<span class='nbtext'><b>Who is {esc(first_sug.get('speaker'))}?</b> {evidence}</span>"
+                  f"<span class='nbact'>{hear}"
+                  f"<form method='post' action='/meeting/{mid}/apply-suggestion' style='margin:0'>"
+                  f"<input type='hidden' name='speaker' value='{esc(first_sug.get('speaker'))}'>"
+                  f"<input type='hidden' name='name' value='{esc(first_sug.get('name'))}'>"
+                  f"<button class='btn mini primary'>It's {esc(first_sug.get('name'))}</button></form>"
+                  f"<button class='btn mini' data-rename-speaker=\"{esc(first_sug.get('speaker'))}\">Someone else</button></span></div>")
+    elif m["status"] == "done" and can_play:
+        unnamed = next((l["speaker"] for l in lines
+                        if (l["speaker"] or "").startswith("Speaker")), None)
+        if unnamed:
+            start = store.one("select start from transcript_lines where meeting_id=? and speaker=?"
+                              " order by position limit 1", (mid, unnamed)) or {"start": 0}
+            banner = (f"<div class='namebanner'><span class='av lg'>?</span>"
+                      f"<span class='nbtext'><b>Who is {esc(unnamed)}?</b> Name them once and it applies everywhere.</span>"
+                      f"<span class='nbact'><button class='btn mini' data-hear-mid='{mid}' data-hear-t='{float(start['start'] or 0):.2f}'>▶ Hear 5s</button>"
+                      f"<button class='btn mini primary' data-rename-speaker=\"{esc(unnamed)}\">Name them</button></span></div>")
 
-        left = f"""
-<div class="pane"><h3>Summary</h3>
-{ f'<div class="headline">{decorate(headline, people)}</div>' if headline else '' }
-<div class="summary">{summary_html(m['summary'], people)}</div></div>
-{('<div class="pane insights"><h3>Key insights</h3>' + icon_list(insights, '◆', 'insights', people) + '</div>') if insights else ''}
-{notes_html}
-{('<div class="pane"><h3>Decisions</h3>' + icon_list(decisions, '✓', 'decisions', people) + '</div>') if decisions else ''}
-{('<div class="pane"><h3>Open questions</h3>' + icon_list(questions, '?', 'questions', people) + '</div>') if questions else ''}
-<div class="pane"><h3>Action items</h3>{act_html}</div>
-{profiles_html}
-{('<div class="pane"><h3>In their words</h3>' + ''.join(f'<blockquote class="quote">{decorate(q, people)}</blockquote>' for q in quotes) + '</div>') if quotes else ''}
-{talk_html}
-{clips_html}
-{events_html}"""
-        right_head = ("<h3>Transcript</h3>"
-                      "<input id='tq' type='search' placeholder='Search this transcript'>"
-                      "<span id='tcount' class='muted' style='font-size:12px;white-space:nowrap'></span>")
-        tr_class = "tr"
+    suggest_html = ""
+    remaining = [s for s in suggestions if not first_sug or s is not first_sug]
+    if remaining:
+        chips = []
+        for sug in remaining:
+            chips.append(
+                f"<div class='act'><span class='chip'>{esc(sug.get('confidence', 'medium'))}</span>"
+                f"<span>{avatar(sug.get('name'))} <b>{esc(sug.get('name'))}</b> — heard as "
+                f"<span class='muted'>{esc(sug.get('speaker'))}</span>"
+                + (f" <span class='sub'>· {esc(sug.get('reason'))}</span>" if sug.get("reason") else "")
+                + f"</span><form method='post' action='/meeting/{mid}/apply-suggestion' style='margin-left:auto'>"
+                f"<input type='hidden' name='speaker' value='{esc(sug.get('speaker'))}'>"
+                f"<input type='hidden' name='name' value='{esc(sug.get('name'))}'>"
+                f"<button class='btn mini primary'>Apply</button></form></div>")
+        suggest_html = ("<div class='pane'><h3>Other likely speakers</h3>"
+                        "<p class='sub' style='margin:-4px 0 8px'>Inferred from how people address each other.</p>"
+                        + "".join(chips) + "</div>")
+
+    legend = ""
+    if lines:
+        seen = []
+        for l in lines:
+            if l["speaker"] and l["speaker"] not in seen:
+                seen.append(l["speaker"])
+        legend_html = "".join(
+            f"<button class='spk legend' data-speaker=\"{esc(sp)}\">{avatar(sp, 'sm')} {esc(sp)}</button>"
+            for sp in seen[:6])
+        legend = f"<div class='tr-legend'>{legend_html}</div>"
+
+    polish_btn = ""
+    if m["status"] == "done" and lines:
+        if m["transcript_raw"]:
+            polish_btn = (f"<form method='post' action='/meeting/{mid}/unpolish' style='margin:0'>"
+                          f"<button class='btn mini' title='Restore the unpolished transcript'>Restore raw</button></form>")
+        else:
+            polish_btn = (f"<form method='post' action='/meeting/{mid}/polish' style='margin:0'>"
+                          f"<button class='btn mini' title='Fix ASR errors with the language model'>Polish</button></form>")
 
     player = ""
     if can_play:
@@ -689,109 +1397,308 @@ def page_meeting(mid):
                 os.makedirs(os.path.dirname(peaks_file), exist_ok=True)
                 with open(peaks_file, "w") as f:
                     json.dump(peaks, f)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 log.warning("peaks (lazy) failed: %s", exc)
                 peaks = [0.5] * 160
-        wave = "".join(f"<i style='height:{max(12, int(p * 100))}%'></i>" for p in peaks)
+        runs = speaker_segments(mid)
+        total = float(m["duration"] or (runs[-1][2] if runs else 0) or 0)
+        def spk_at(t, _i=[0]):
+            while _i[0] < len(runs) - 1 and t >= runs[_i[0]][2]:
+                _i[0] += 1
+            if runs and runs[_i[0]][1] - 2 <= t <= runs[_i[0]][2] + 2:
+                return sp_class(runs[_i[0]][0])
+            return "quiet"
+        n_peaks = max(1, len(peaks))
+        wave = "".join(
+            f"<i class='{spk_at(total * i / n_peaks) if total else 'quiet'}' style='height:{max(12, int(p * 100))}%'></i>"
+            for i, p in enumerate(peaks))
         player = (f"<div class='player' data-mid='{mid}'>"
                   f"<button class='pbtn' id='pp' title='Play/pause'>▶</button>"
                   f"<button class='pbtn sec' data-skip='-15' title='Back 15s'>↺</button>"
                   f"<span class='tl' id='cur'>0:00</span>"
-                  f"<div class='wave' id='wave'>{wave}</div>"
+                  f"<div class='wave spk' id='wave'>{wave}</div>"
                   f"<span class='tl' id='dur'>—</span>"
                   f"<button class='pbtn sec' data-skip='15' title='Forward 15s'>↗</button>"
                   f"<button class='speed' id='spd'>1×</button></div>"
                   f"<audio id='player' src='/recording/{mid}' preload='metadata'></audio>")
 
-    hint = ("<span class='chip'>Click ✂ on two lines to cut a clip</span>"
-            if can_play and lines and m["status"] == "done" else "")
-    suggestions = json.loads(m["speaker_suggestions"]) if m["speaker_suggestions"] else []
-    suggest_html = ""
-    if suggestions:
-        chips = []
-        for sug in suggestions:
-            conf = sug.get("confidence", "medium")
-            chip_cls = "ok" if conf == "high" else ""
-            chips.append(
-                f"<div class='act'><span class='chip {chip_cls}'>{esc(conf)}</span>"
-                f"<span>{avatar(sug['name'])} <b>{esc(sug['name'])}</b> — heard as "
-                f"<span class='muted'>{esc(sug['speaker'])}</span>"
-                + (f" <span class='sub'>· {esc(sug['reason'])}</span>" if sug.get("reason") else "")
-                + f"</span><form method='post' action='/meeting/{mid}/apply-suggestion' style='margin-left:auto'>"
-                f"<input type='hidden' name='speaker' value='{esc(sug['speaker'])}'>"
-                f"<input type='hidden' name='name' value='{esc(sug['name'])}'>"
-                f"<button class='btn mini primary'>Apply</button></form></div>")
-        suggest_html = ("<div class='card'><h3>Likely speakers</h3>"
-                        "<p class='sub' style='margin:-4px 0 8px'>Inferred from how people address each other — "
-                        "apply to name them everywhere.</p>" + "".join(chips) + "</div>")
+    events_html = ""
+    if events:
+        ev = "".join(f"<div class='evline'><span>{esc(e['created'][11:16])}</span>"
+                     f"<span>{esc(e['text'])}</span></div>" for e in events)
+        events_html = (f"<div class='pane'><details class='more'><summary>Processing history</summary>"
+                       f"<div class='evs' style='margin-top:10px'>{ev}</div></details></div>")
 
-    legend = ""
-    if lines:
-        seen = []
-        for l in lines:
-            if l["speaker"] and l["speaker"] not in seen:
-                seen.append(l["speaker"])
-        suggestions = json.loads(m["speaker_suggestions"]) if m["speaker_suggestions"] else []
-    suggest_html = ""
-    if suggestions:
-        chips = []
-        for sug in suggestions:
-            conf = sug.get("confidence", "medium")
-            chip_cls = "ok" if conf == "high" else ""
-            chips.append(
-                f"<div class='act'><span class='chip {chip_cls}'>{esc(conf)}</span>"
-                f"<span>{avatar(sug['name'])} <b>{esc(sug['name'])}</b> — heard as "
-                f"<span class='muted'>{esc(sug['speaker'])}</span>"
-                + (f" <span class='sub'>· {esc(sug['reason'])}</span>" if sug.get("reason") else "")
-                + f"</span><form method='post' action='/meeting/{mid}/apply-suggestion' style='margin-left:auto'>"
-                f"<input type='hidden' name='speaker' value='{esc(sug['speaker'])}'>"
-                f"<input type='hidden' name='name' value='{esc(sug['name'])}'>"
-                f"<button class='btn mini primary'>Apply</button></form></div>")
-        suggest_html = ("<div class='card'><h3>Likely speakers</h3>"
-                        "<p class='sub' style='margin:-4px 0 8px'>Inferred from how people address each other — "
-                        "apply to name them everywhere.</p>" + "".join(chips) + "</div>")
+    if m["status"] in ("working", "queued", "error"):
+        timeline = "".join(
+            f"<div class='evline'><span>{esc(e['created'][11:16])}</span><span>{esc(e['text'])}</span></div>"
+            for e in events[-6:])
+        left = (f"<div class='card mpane'><div class='pane'><h3>Processing — {esc(m['detail'] or m['status'])}</h3>"
+                + ("<div class='sk' style='width:90%'></div><div class='sk' style='width:70%'></div>"
+                   "<div class='sk' style='width:80%'></div><div class='sk' style='width:55%'></div>"
+                   if m["status"] == "working" else "")
+                + (f"<div class='notice'>{esc(m['error'])}</div>" if m["error"] else "")
+                + (f"<form method='post' action='/meeting/{mid}/retry' style='margin:10px 0'>"
+                   f"<button class='btn primary'>Retry this recording</button></form>" if m["status"] == "error" else "")
+                + f"<div class='evs'>{timeline}</div></div></div>")
+        right_head = "<h3>Transcript</h3>"
+        tr_class = "tr"
+    else:
+        act_html = "".join(
+            f"<div class='act'><span class='cbx {'on' if a['done'] else ''}' data-act='{a['id']}'>{'✓' if a['done'] else ''}</span>"
+            f"<span class='atask'><span class=\"{'strike' if a['done'] else ''}\">{decorate(a['task'], people)}</span>"
+            + (f"<span class='ameta'>{avatar(a['owner'])} {esc(a['owner'])}</span>" if a["owner"] else "")
+            + (f"<span class='chip'>due {esc(a['due'])}</span>" if a["due"] else "")
+            + "</span></div>" for a in acts) or "<p class='sub'>No action items were found.</p>"
 
-    legend = ""
-    if lines:
-        seen = []
-        for l in lines:
-            if l["speaker"] and l["speaker"] not in seen:
-                seen.append(l["speaker"])
-        legend_html = "".join(
-            f"<button class='spk legend' data-speaker=\"{esc(sp)}\">{avatar(sp, 'sm')} {esc(sp)}</button>"
-            for sp in seen[:6])
-        legend = f"<div class='tr-legend'>{legend_html}</div>"
-    polish_btn = ""
-    if m["status"] == "done" and lines:
-        if m["transcript_raw"]:
-            polish_btn = (f"<form method='post' action='/meeting/{mid}/unpolish'>"
-                          f"<button class='btn mini' title='Restore the unpolished transcript'>Restore raw</button></form>")
-        else:
-            polish_btn = (f"<form method='post' action='/meeting/{mid}/polish'>"
-                          f"<button class='btn mini' title='Fix ASR errors with the language model'>Polish</button></form>")
-    polished = (" <span class='chip'>polished</span>" if m["polished_at"] else "")
+        notes_html = ""
+        if notes:
+            items = "".join(f"<li>{decorate(n, people)}</li>" for n in notes)
+            if len(notes) > 8:
+                notes_html = (f"<div class='sec'>Detailed notes</div><details class='more'>"
+                              f"<summary>Show all {len(notes)} points discussed</summary>"
+                              f"<ul class='notes' style='margin-top:10px'>{items}</ul></details>")
+            else:
+                notes_html = f"<div class='sec'>Detailed notes</div><ul class='notes'>{items}</ul>"
+
+        points = insights[:5]
+        full = f"<div class='summary' id='brieftext'>{summary_html(m['summary'], people)}</div>"
+        brief = (f"<div class='tabpane on' data-pane='brief'>"
+                 + (f"<p class='lead'>{decorate(headline, people)}</p>" if headline else "")
+                 + (f"<ul class='points'>{''.join(f'<li>{decorate(x, people)}</li>' for x in points)}</ul>" if points else full)
+                 + (f"<div class='sec'>Decided</div>{icon_list(decisions[:4], '✓', 'decisions', people)}" if decisions else "")
+                 + (f"<details class='more fullbrief'><summary>Read the full brief</summary>{full}</details>" if points else "")
+                 + "</div>")
+        details_notes = notes_html
+        actions = (f"<div class='tabpane' data-pane='actions'>"
+                   f"<div class='sec'>Action items <span>{len(open_acts)} open</span></div>{act_html}"
+                   + (f"<div class='sec' style='margin-top:14px'>Decisions</div>{icon_list(decisions, '✓', 'decisions', people)}" if decisions else "")
+                   + (f"<div class='sec' style='margin-top:14px'>Open questions</div>{icon_list(questions, '?', 'questions', people)}" if questions else "")
+                   + f"<div class='row' style='margin-top:16px'><a class='btn primary' href='/meeting/{mid}/followup'>✉ Draft follow-up email</a></div></div>")
+        details = (f"<div class='tabpane' data-pane='details'>"
+                   + (f"<div class='pane'>{details_notes}</div>" if details_notes else "")
+                   + record_html + profiles_html
+                   + (f"<div class='pane'><h3>In their words</h3>" + "".join(
+                       f"<blockquote class='quote'>{decorate(q, people)}</blockquote>" for q in quotes) + "</div>" if quotes else "")
+                   + talk_html + clips_html
+                   + (f"<div class='pane'><h3>Topics</h3><div class='row'>{topics_html}</div></div>" if topics else "")
+                   + series_html + suggest_html + events_html + "</div>")
+        left = (f"<div class='card mpane'><div class='texttabs' id='mtabs' role='tablist'>"
+                f"<button class='on' data-tab='brief' role='tab'>Brief</button>"
+                f"<button data-tab='actions' role='tab'>Actions{f' <span>{len(open_acts)}</span>' if open_acts else ''}</button>"
+                f"<button data-tab='details' role='tab'>Details</button></div>{brief}{actions}{details}</div>")
+        right_head = ("<h3>Transcript</h3>"
+                      "<input id='tq' type='search' placeholder='Search this transcript'>"
+                      "<span id='tcount' class='muted' style='font-size:12px;white-space:nowrap'></span>")
+        tr_class = "tr"
+
+    status = "" if m["status"] == "done" else status_chip(m)
     right = (f"<div class='{tr_class}' data-meeting='{mid}'>"
+             f"{player}{banner}"
              f"<div class='tr-head'>{right_head}{polish_btn}</div>{legend}"
              f"<div class='tr-body' id='tlines'>{transcript_html or '<p class=sub style=\"padding:12px\">Transcript not ready yet.</p>'}</div></div>")
 
+    menu = (f"<details class='menu'><summary class='btn'>Regenerate ▾</summary><div class='menubody'>"
+            f"<form method='post' action='/meeting/{mid}/rebrief'><button class='menuitem'>Rewrite brief</button></form>"
+            f"<form method='post' action='/meeting/{mid}/resummarize'><button class='menuitem'>Regenerate summary</button></form>"
+            f"<form method='post' action='/meeting/{mid}/rerun'><button class='menuitem'>Transcribe again</button></form>"
+            f"</div></details>"
+            f"<details class='menu'><summary class='btn iconmenu' title='More actions'>⋯</summary><div class='menubody'>"
+            f"<a class='menuitem' href='/meeting/{mid}/followup'>Draft follow-up email</a>"
+            f"<form method='post' action='/meeting/{mid}/delete' onsubmit=\"return confirm('Delete this meeting?')\">"
+            f"<button class='menuitem danger'>Delete meeting</button></form></div></details>")
     body = f"""
-<div class="pagehead">
-<h1>{esc(m["title"]) or esc(m["source_name"])} <button class="iconbtn" id="titlebtn" title="Rename this meeting">✎</button></h1>
-<div class="actions">
-<form method="post" action="/meeting/{mid}/rebrief"><button class="btn" title="Rewrite just the long brief from the saved notes (fast)">Rewrite brief</button></form>
-<form method="post" action="/meeting/{mid}/resummarize"><button class="btn" title="Re-run the whole summary from the saved transcript">Re-summarize</button></form>
-<form method="post" action="/meeting/{mid}/rerun"><button class="btn">Rerun</button></form>
-<form method="post" action="/meeting/{mid}/delete" onsubmit="return confirm('Delete this meeting?')"><button class="btn danger">Delete</button></form>
-</div></div>
-<div class="metabar">{meta_html} <span class="sep"></span> {status_chip(m)} {polished} {hint}</div>
-{ f'<div class="row topics" style="margin:-4px 0 14px">{topics_html}</div>' if topics else '' }
-{suggest_html}
-{player}
+<div class="pagehead mhead">
+<div><h1>{esc(m["title"]) or esc(m["source_name"])} <button class="iconbtn" id="titlebtn" title="Rename this meeting">✎</button></h1>
+<div class="metabar">{meta_html} {status}</div></div>
+<div class="actions"><button class="btn" id="briefcopy" data-copy-target="#brieftext">Copy brief</button>{menu}</div>
+</div>
 <div class="mgrid"><div class="col">{left}</div>{right}</div>"""
     return page_shell(body, nav="home", title=m["title"] or m["source_name"])
 
 
+def page_people():
+    people = people_list(_uid())
+    if not people:
+        return page_shell(empty_state("☺", "No people yet",
+                                      "People appear here once a transcript has named speakers or tasks."),
+                          nav="people", title="People")
+    rows = []
+    for p in people:
+        if p["meetings"]:
+            line = (f"{p['meetings']} meeting{'s' if p['meetings'] != 1 else ''}"
+                    + (f", last met {long_date(p['last'])}" if p["last"] else ""))
+        else:
+            line = "Named in tasks, not heard speaking yet"
+        owes = (f"<span class='owes'><mark>Owes you {p['open']}</mark></span>" if p["open"]
+                else "<span class='owes'></span>")
+        rows.append(
+            f"<a class='prow' href='{person_url(p['name'])}'>{avatar(p['name'], 'lg')}"
+            f"<span class='pn'><b>{esc(p['name'])}</b><small>{esc(line)}</small></span>{owes}</a>")
+    body = (f"<div class='mhead'><div><h1>People</h1>"
+            f"<div class='sub'>Everyone from your meetings, most recent first.</div></div>"
+            f"<div class='actions'><a class='btn' href='/series'>Series</a></div></div>"
+            f"<div class='card plist'>{''.join(rows)}</div>")
+    return page_shell(body, nav="people", title="People")
+
+
+def page_person(name):
+    name = urllib.parse.unquote(name or "").strip()
+    if not name:
+        return page_shell("<div class='empty'><b>No person named.</b></div>", nav="people", title="Person")
+    data = person_data(name, _uid())
+    if not data["meetings"] and not data["owed"] and not data["mine"]:
+        return page_shell(empty_state("☺", f"No record for {name}",
+                                      "Once a transcript names them, their meetings and open loops appear here."),
+                          nav="people", title=name)
+    last = data["last"] or {}
+    prep = prep_text(data)
+    stats = (f"<div class='cols3'>"
+             f"<div class='card stat'><b>{len(data['owed'])}</b><span>things {esc(name)} owes you</span></div>"
+             f"<div class='card stat'><b>{len(data['mine'])}</b><span>things you owe {esc(name)}</span></div>"
+             f"<div class='card stat'><b>{data['talk_pct']}%</b><span>of talk time when you meet</span></div></div>")
+
+    def task_rows(items, empty):
+        if not items:
+            return f"<p class='sub'>{empty}</p>"
+        rows = []
+        for a in items[:12]:
+            due = f"<span class='chip {'bad' if a['overdue'] else ''}'>due {esc(a['due'])}</span>" if a["due"] else ""
+            rows.append(f"<div class='personrow'><span class='dotline'></span><div><b>{esc(a['task'])}</b>"
+                        f"<div class='sub'>{esc(a['title'] or a['source_name'])}</div></div>{due}</div>")
+        return "".join(rows)
+
+    questions = "".join(f"<li>{esc(q)}</li>" for q in data["questions"][:6])
+    topics = "".join(f"<span class='chip'>{esc(t)}</span>" for t in data["topics"])
+    meetings = []
+    for m in data["meetings"][:12]:
+        meetings.append(
+            f"<a class='li' href='/meeting/{m['id']}'><div class='t'>{esc(m['title'] or m['source_name'])}"
+            f"<small>{esc(summary_snippet(m, 100))}</small></div>"
+            f"<span class='meta'>{day_label(m['held_on'] or m['created'])}</span></a>")
+    body = f"""
+<div class="mhead"><div class="ph">{avatar(name, 'lg')}<div><h1>{esc(name)}</h1>
+<div class="sub">{len(data['meetings'])} meeting{'s' if len(data['meetings']) != 1 else ''}{', last met ' + long_date(last.get('held_on') or last.get('created')) if last else ''}{'' if data['voice'] or not data['meetings'] else ', voice not learned yet'}</div></div></div>
+<div class="actions"><a class="btn" href="/ask?q={urllib.parse.quote('What did ' + name + ' say?')}&scope={urllib.parse.quote('person:' + name)}">Ask about {esc(name)}</a>
+<button class="btn primary" data-copy="{esc(prep)}">Copy prep</button></div></div>
+{stats}
+<div class="card pane" id="prep"><div class="sec">Before you meet {esc(name)} <span>{day_label(last.get('held_on') or last.get('created')) if last else ''}</span></div>
+{speaker_ribbon(last['id']) if last else ""}
+{f"<div class='rlegend'>{ribbon_legend(last['id'])}</div>" if last else ""}
+{f"<p class='lead'>{decorate(last.get('headline') or summary_snippet(last, 220), [name])}</p>" if last else ""}
+{f"<div class='summary'><p>{esc(plain(last.get('summary'))[:700])}</p></div>" if last and last.get('summary') else ""}
+{f"<div class='row topics' style='margin:10px 0'>{topics}</div>" if topics else ""}
+{f"<div class='sec'>Open questions</div><ul class='notes'>{questions}</ul>" if questions else ""}</div>
+<div class="two">
+<div class="card pane"><div class="sec">They owe you <span>{len(data['owed'])}</span></div>{task_rows(data['owed'], 'Nothing open.')}</div>
+<div class="card pane"><div class="sec">You owe them <span>{len(data['mine'])}</span></div>{task_rows(data['mine'], 'Nothing open.')}</div>
+</div>
+<div class="card mlist"><div class="wk" style="border-top:0">Meetings together</div>{''.join(meetings)}</div>"""
+    return page_shell(body, nav="people", title=name)
+
+
+def page_series_list():
+    rows = store.all_series(_uid())
+    if not rows:
+        return page_shell(empty_state("≋", "No series yet",
+                                      "Open a meeting → Details → Series to link an interview loop, a recurring 1:1, or a project."),
+                          nav="home", title="Series")
+    cards = "".join(
+        f"<a class='personcard' href='/series/{s['id']}'><span class='av lg sp{sum(ord(c) for c in s['name'].lower()) % 8}'>≋</span>"
+        f"<div><div class='pname'>{esc(s['name'])}</div>"
+        f"<div class='sub'>{s['n']} meeting{'s' if s['n'] != 1 else ''}"
+        + (f" · last {day_label(s['last_at'])}" if s["last_at"] else "") + "</div></div></a>"
+        for s in rows)
+    return page_shell(
+        f"<div class='mhead'><div><h1>Series</h1><div class='sub'>Related meetings, linked together</div></div></div>"
+        f"<div class='peoplegrid'>{cards}</div>", nav="home", title="Series")
+
+
+def page_series(sid):
+    row = store.one("select * from series where id=? and user_id=?", (sid, _uid()))
+    if not row:
+        return page_shell("<div class='empty'><b>That series is gone.</b></div>", nav="home", title="Series")
+    meetings = store.series_meetings(sid, _uid())
+    if not meetings:
+        return page_shell(empty_state("≋", row["name"], "No meetings in this series yet."),
+                          nav="home", title=row["name"])
+    decisions, questions = [], []
+    for m in meetings[:3]:
+        try:
+            decisions.extend(json.loads(m["decisions"] or "[]"))
+        except ValueError:
+            pass
+        try:
+            questions.extend(json.loads(m["open_questions"] or "[]"))
+        except ValueError:
+            pass
+    def series_row(m):
+        n = open_count(m["id"])
+        chip = f"<span class='chip'>{n} open</span> " if n else ""
+        return (f"<a class='li' href='/meeting/{m['id']}'><div class='t'>"
+                f"{esc(m['title'] or m['source_name'])}"
+                f"<small>{esc(summary_snippet(m, 100))}</small></div>"
+                f"<span class='meta'>{chip}{day_label(m['held_on'] or m['created'])}</span></a>")
+    rows = "".join(series_row(m) for m in meetings)
+    body = (f"<div class='mhead'><div><h1>{esc(row['name'])}</h1>"
+            f"<div class='sub'>{len(meetings)} meeting{'s' if len(meetings) != 1 else ''} in this series · "
+            f"<a href='/series'>All series</a></div></div>"
+            f"<a class='btn' href='/ask?q={urllib.parse.quote('Summarise the ' + row['name'] + ' series')}'>✦ Ask about this series</a></div>"
+            + (f"<div class='card pane'><div class='sec'>Decisions</div>{icon_list(decisions[:8], '✓', 'decisions')}</div>" if decisions else "")
+            + (f"<div class='card pane'><div class='sec'>Open questions</div>{icon_list(questions[:6], '?', 'questions')}</div>" if questions else "")
+            + f"<div class='card mlist'>{rows}</div>")
+    return page_shell(body, nav="home", title=row["name"])
+
+
+def page_followup(mid, fresh=False):
+    m = store.one("select * from meetings where id=? and user_id=?", (mid, _uid()))
+    if not m:
+        return page_shell("<div class='empty'><b>That meeting is gone.</b></div>", nav="home", title="Follow-up")
+    acts = store.all_rows("select task, owner, due from action_items where meeting_id=?"
+                          " and dismissed=0 order by position", (mid,))
+    try:
+        decisions = json.loads(m["decisions"] or "[]")
+    except ValueError:
+        decisions = []
+    key = hashlib.sha1(("|".join([
+        m["title"] or "", m["summary"] or "", json.dumps(decisions, sort_keys=True),
+        json.dumps(acts, sort_keys=True)])).encode()).hexdigest()
+    cached = store.get_followup(mid)
+    text = ""
+    error = ""
+    if cached and cached["source_key"] == key and not fresh:
+        text = cached["text"]
+    else:
+        prompt = f"""Write the follow-up email after this meeting. Plain text only, no markdown.
+Start with "Subject: " and a specific subject line. Then a blank line, then the body.
+The body should be 3 short paragraphs, warm and direct: thank people briefly, recap the
+decisions in one or two sentences, then list each person's action items with due dates.
+Do not invent anything. Sign off as {(store.user_by_id(_uid()) or {}).get('name', '')}.
+Meeting: {m['title']}
+Summary: {plain(m['summary'])[:4500]}
+Decisions: {'; '.join(str(d) for d in decisions[:10])}
+Action items: {'; '.join((a['task'] + (f" ({a['owner']})" if a['owner'] else '') + (f" due {a['due']}" if a['due'] else '')) for a in acts[:12])}"""
+        try:
+            text = summarize._chat(prompt, think=False).strip()
+            if text:
+                store.save_followup(mid, text, key)
+        except Exception as exc:  # noqa: BLE001
+            error = str(exc)
+    content = (f"<pre class='email' id='emailbox'>{esc(text)}</pre>" if text
+               else f"<div class='notice'>Could not draft the email: {esc(error or 'empty response')}</div>")
+    body = (f"<div class='mhead'><div><h1>Follow-up email</h1>"
+            f"<div class='sub'><a href='/meeting/{mid}'>{esc(m['title'] or m['source_name'])}</a> · "
+            f"copy and paste this into your mail app; nothing is sent.</div></div>"
+            f"<div class='actions'><button class='btn primary' data-copy-target='#emailbox'>Copy email</button>"
+            f"<a class='btn' href='/meeting/{mid}/followup?fresh=1'>Regenerate</a></div></div>"
+            f"<div class='card pane'>{content}</div>")
+    return page_shell(body, nav="home", title="Follow-up email")
+
+
 def page_settings():
+    user_id = _uid()
+    owner = user_id == store.owner_id()
+    paths = WATCHER.dirs_for(user_id)
     watch_ok = os.path.isdir(WATCHER.watch_dir)
     disk = shutil.disk_usage(os.path.expanduser("~"))
     models_mb = 0
@@ -799,25 +1706,28 @@ def page_settings():
         p = os.path.join(ROOT, d)
         if os.path.isdir(p):
             models_mb = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(p) for f in fs) // (1024 * 1024)
-    health = [
-        ("Watch folder", f"{esc(WATCHER.watch_dir)} — {'exists' if watch_ok else '<b>missing</b>'}"),
-        ("Output folder", esc(WATCHER.out_dir)),
+    health = []
+    idx = retrieval.status()
+    if owner:
+        health.append(("Watch folder", f"{esc(WATCHER.watch_dir)} — {'exists' if watch_ok else '<b>missing</b>'}"))
+    health.append(("Your files", esc(paths["out"]) + (" — pCloud" if owner else " — private to this account")))
+    health.extend([
         ("Whisper model", f"{esc(WATCHER.whisper_model)} (faster-whisper, CPU)"),
-        ("Summary model", f"{esc(WATCHER.llm_model)} via Ollama — "
-         f"{'reachable' if summarize.ollama_ok(WATCHER.llm_model) else '<b>not reachable</b>'}"),
-        ("Model provider", f"<b>{esc(summarize.llm_provider())}</b>"
-         + (f" · {esc(summarize.opencode_provider())}/{esc(summarize.opencode_model())}"
-            if summarize.llm_provider() == "opencode" else " · local, nothing leaves this machine")),
+        ("Answer model", f"{esc(summarize.opencode_model())} via {esc(summarize.opencode_provider())} — "
+         f"{'reachable' if summarize.llm_ready() else '<b>not reachable</b>'}"),
+        ("Search index", f"{idx['chunks']} passages · {esc(idx['model'])}"
+         + (f" · updated {esc(idx['updated'])}" if idx["updated"] else " · building")
+         if idx["ready"] else "not built yet — keyword fallback is active"),
         ("Speaker labels", "on — HF_TOKEN is set" if os.environ.get("HF_TOKEN")
          else "off — set HF_TOKEN in .env"),
         ("Diarization", f"{esc(transcribe.diarize_device())} · {esc(os.environ.get('HUDDLE_TORCH_THREADS', '8'))} threads"),
         ("Disk", f"{disk.free // (1024 ** 3)} GB free · models and media {models_mb} MB"),
-    ]
+    ])
     health_html = "".join(f"<div class='def'><span>{k}</span><span>{v}</span></div>" for k, v in health)
 
     profiles = store.voice_profiles()
     voices_html = "".join(
-        f"<div class='act'><span class='chip ok'>voice</span>"
+        f"<div class='act'>"
         f"<span style='display:flex;align-items:center;gap:8px'>{avatar(p['name'], 'lg')}"
         f"<b>{esc(p['name'])}</b><span class='sub'>{p['samples']} sample{'s' if p['samples'] != 1 else ''}"
         f" · updated {esc(p['updated'][:10])}</span></span>"
@@ -826,7 +1736,8 @@ def page_settings():
         f"<button class='btn mini'>Forget</button></form></div>" for p in profiles) or \
         "<p class='sub'>No voices yet. Name a speaker on any meeting and Huddle remembers their voice.</p>"
 
-    errs = store.all_rows("select * from meetings where status='error' order by id desc")
+    errs = store.all_rows(
+        "select * from meetings where status='error' and user_id=? order by id desc", (user_id,))
     err_html = "".join(
         f"<div class='act'><span class='chip bad'>error</span><span>"
         f"<a href='/meeting/{e['id']}'>{esc(e['title']) or esc(e['source_name'])}</a> — "
@@ -837,7 +1748,7 @@ def page_settings():
 
     events = store.all_rows(
         "select e.created, e.text, m.source_name from events e join meetings m on m.id=e.meeting_id"
-        " order by e.id desc limit 20")
+        " where m.user_id=? order by e.id desc limit 20", (user_id,))
     ev_html = "".join(f"<div class='evline'><span>{esc(e['created'][:16])}</span>"
                       f"<span>{esc(e['source_name'])} — {esc(e['text'])}</span></div>"
                       for e in events) or "<p class='sub'>—</p>"
@@ -850,12 +1761,17 @@ def page_settings():
     body = f"""
 <div class="pagehead"><h1>Settings</h1></div>
 
+<div class="card" id="account"><h3>Your account</h3>
+<div class="row"><span>Signed in as <b>{esc((store.user_by_id(user_id) or {}).get('name') or '')}</b>
+<span class="muted">{esc((store.user_by_id(user_id) or {}).get('email') or '')}</span></span>
+<form method="post" action="/logout" style="margin:0 0 0 auto"><button class="btn">Sign out</button></form></div></div>
+
 <div class="card"><h3>Meeting template</h3>
 <form method="post" action="/settings/style">
 <label class="field" for="style">Summary style for new meetings</label>
 <div class="row"><select id="style" name="style" class="wide">{style_opts}</select>
 <button class="btn primary">Save</button></div></form>
-<p class="sub" style="margin:10px 0 0">Shapes the summary's emphasis. Rerun a meeting to apply it.</p></div>
+<p class="sub" style="margin:10px 0 0">Shapes new meetings. A meeting page can use a different template, including Interview.</p></div>
 
 <div class="card"><h3>Topic trackers</h3>
 <form method="post" action="/settings/topics">
@@ -894,13 +1810,15 @@ def page_settings():
 <span class="sub">After each meeting: fix ASR errors, then suggest names for unnamed speakers.</span>
 </div></form></div>
 
-<div class="card"><h3>Queue</h3>
+{'''<div class="card"><h3>Queue</h3>
 <form method="post" action="/settings/queue"><div class="row">
-<input type="hidden" name="paused" value="{0 if paused else 1}">
-<span class="chip {'bad' if paused else 'ok'}">{'Paused' if paused else 'Running'}</span>
-<button class="btn">{'Resume the queue' if paused else 'Pause the queue'}</button>
-<span class="sub">Recordings process one at a time; a new file waits for the previous one.</span>
-</div></form></div>
+<input type="hidden" name="paused" value="%s">
+<span class="chip %s">%s</span>
+<button class="btn">%s</button>
+<span class="sub">Recordings process one at a time; a new file waits for the previous one. This pauses the pCloud Inbox and every account's uploads.</span>
+</div></form></div>''' % ("0" if paused else "1", "bad" if paused else "ok",
+                         "Paused" if paused else "Running",
+                         "Resume the queue" if paused else "Pause the queue") if owner else ""}
 
 <div class="card"><h3>System</h3>{health_html}</div>
 
@@ -921,14 +1839,14 @@ JS_APP = r"""
   if (mh) mid = mh.getAttribute('data-meeting');
 
   // ---- theme ----
-  var tbtn = document.getElementById('themebtn');
+  var tbtns = document.querySelectorAll('.themebtn');
   var saved = localStorage.getItem('huddle-theme');
   if (saved === 'dark' || (!saved && matchMedia('(prefers-color-scheme: dark)').matches))
     document.documentElement.classList.add('dark');
-  if (tbtn) tbtn.addEventListener('click', function () {
+  tbtns.forEach(function (tbtn) { tbtn.addEventListener('click', function () {
     var dark = document.documentElement.classList.toggle('dark');
     localStorage.setItem('huddle-theme', dark ? 'dark' : 'light');
-  });
+  }); });
 
   // ---- toasts ----
   var toastEl = null;
@@ -944,7 +1862,137 @@ JS_APP = r"""
     toastEl._t = setTimeout(function () { toastEl.classList.remove('on'); }, 4000);
   }
 
-  // ---- command palette ----
+  // ---- tabs, menus, copy, small audio ----
+  function copyText(text) {
+    if (!text) return;
+    navigator.clipboard.writeText(text).then(function () { toast('Copied'); });
+  }
+  document.querySelectorAll('[data-tab]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var key = btn.getAttribute('data-tab');
+      document.querySelectorAll('[data-tab]').forEach(function (b) {
+        b.classList.toggle('on', b === btn);
+      });
+      document.querySelectorAll('[data-pane]').forEach(function (pane) {
+        pane.classList.toggle('on', pane.getAttribute('data-pane') === key);
+      });
+      var grid = document.querySelector('.mgrid');
+      if (grid) grid.classList.toggle('show-right', key !== 'details');
+    });
+  });
+  document.addEventListener('click', function (e) {
+    if (!e.target.closest('.menu')) {
+      document.querySelectorAll('.menu[open]').forEach(function (d) { d.open = false; });
+    }
+  });
+  document.querySelectorAll('[data-copy]').forEach(function (btn) {
+    btn.addEventListener('click', function () { copyText(btn.getAttribute('data-copy')); });
+  });
+  document.querySelectorAll('[data-copy-target]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var el = document.querySelector(btn.getAttribute('data-copy-target'));
+      copyText(el ? (el.innerText || el.textContent) : '');
+    });
+  });
+  var hears = {};
+  function playMoment(mid, t, secs) {
+    if (!mid || !isFinite(t)) return;
+    var key = mid + ':' + t;
+    var audio = hears[key];
+    if (!audio) { audio = new Audio('/recording/' + mid); hears[key] = audio; }
+    audio.currentTime = t;
+    audio.play().catch(function () {});
+    clearTimeout(audio._stop);
+    if (secs) audio._stop = setTimeout(function () { audio.pause(); }, secs * 1000);
+  }
+  document.querySelectorAll('[data-hear-mid]').forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.preventDefault();
+      playMoment(btn.getAttribute('data-hear-mid'), parseFloat(btn.getAttribute('data-hear-t')), 6);
+    });
+  });
+  document.querySelectorAll('[data-play-mid]').forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.preventDefault();
+      playMoment(btn.getAttribute('data-play-mid'), parseFloat(btn.getAttribute('data-play-t')), 8);
+    });
+  });
+  document.querySelectorAll('[data-act-done]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      fetch('/action/' + btn.getAttribute('data-act-done') + '/toggle', { method: 'POST' })
+        .then(function () { location.reload(); });
+    });
+  });
+  document.querySelectorAll('[data-snooze]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var d = new Date(); d.setDate(d.getDate() + 1);
+      var iso = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' +
+                String(d.getDate()).padStart(2, '0');
+      fetch('/action/' + btn.getAttribute('data-snooze') + '/due', {
+        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'due=' + encodeURIComponent(iso)
+      }).then(function () { toast('Snoozed to tomorrow'); location.reload(); });
+    });
+  });
+  document.querySelectorAll('[data-act-due]').forEach(function (inp) {
+    inp.addEventListener('change', function () {
+      fetch('/action/' + inp.getAttribute('data-act-due') + '/due', {
+        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'due=' + encodeURIComponent(inp.value)
+      }).then(function () { location.reload(); });
+    });
+  });
+  document.querySelectorAll('[data-dismiss]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      fetch('/action/' + btn.getAttribute('data-dismiss') + '/dismiss', { method: 'POST' })
+        .then(function () { toast('Removed from tasks'); location.reload(); });
+    });
+  });
+  document.querySelectorAll('[data-rename-speaker]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var speaker = btn.getAttribute('data-rename-speaker');
+      var name = prompt('Who is ' + speaker + '?', '');
+      if (!name) return;
+      fetch('/meeting/' + mid + '/rename', {
+        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'speaker=' + encodeURIComponent(speaker) + '&name=' + encodeURIComponent(name)
+      }).then(function () { location.reload(); });
+    });
+  });
+
+  // ---- drop a recording anywhere ----
+  var dropzone = document.createElement('div');
+  dropzone.className = 'dropzone';
+  dropzone.innerHTML = '<div><b>Drop a recording</b><span>it starts processing on this machine</span></div>';
+  document.body.appendChild(dropzone);
+  function hasFiles(e) {
+    return e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types || [], 'Files') >= 0;
+  }
+  var dragDepth = 0;
+  window.addEventListener('dragenter', function (e) {
+    if (!hasFiles(e)) return;
+    e.preventDefault(); dragDepth++; dropzone.classList.add('on');
+  });
+  window.addEventListener('dragover', function (e) {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+  });
+  window.addEventListener('dragleave', function (e) {
+    if (!hasFiles(e)) return;
+    dragDepth--; if (dragDepth <= 0) { dragDepth = 0; dropzone.classList.remove('on'); }
+  });
+  window.addEventListener('drop', function (e) {
+    if (!hasFiles(e)) return;
+    e.preventDefault(); dragDepth = 0; dropzone.classList.remove('on');
+    var file = e.dataTransfer.files && e.dataTransfer.files[0];
+    if (!file) return;
+    var fd = new FormData(); fd.append('file', file);
+    toast('Uploading ' + file.name + '…');
+    fetch('/upload', { method: 'POST', body: fd }).then(function () {
+      location.href = '/?uploaded=1';
+    }).catch(function () { toast('Upload failed'); });
+  });
+
   var pal = document.getElementById('pal'), palq = document.getElementById('palq'),
       palr = document.getElementById('palr');
   function openPal() { pal.hidden = false; palq.value = ''; renderPal(''); palq.focus(); }
@@ -954,7 +2002,7 @@ JS_APP = r"""
       .then(function (d) {
         var html = '';
         html += '<div class="palgroup">Jump to</div>' +
-          [['/', '◷ Home'], ['/tasks', '✓ Tasks'], ['/ask', '✦ Ask Huddle'],
+          [['/', '◷ Today'], ['/tasks', '✓ Tasks'], ['/people', '☺ People'], ['/ask', '✦ Ask Huddle'],
            ['/search', '⌕ Search'], ['/settings', '⚙ Settings']]
             .map(function (p) { return '<div class="palrow" data-href="' + p[0] + '">' + p[1] + '</div>'; }).join('');
         if (d.meetings.length)
@@ -1043,6 +2091,14 @@ JS_APP = r"""
   }
 
   // ---- transcript: karaoke follow, seek, copy, clip, rename ----
+  var startAt = null;
+  try { startAt = parseFloat(new URLSearchParams(location.search).get('t')); } catch (e) {}
+  if (player && isFinite(startAt)) {
+    player.addEventListener('loadedmetadata', function () {
+      player.currentTime = Math.max(0, Math.min(startAt, player.duration || startAt));
+      player.play().catch(function () {});
+    });
+  }
   var lines = Array.prototype.slice.call(document.querySelectorAll('.trow'));
   var follow = true;
   function karaoke(t) {
@@ -1188,24 +2244,34 @@ def page_appjs():
 
 PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>$page_title · Huddle</title><style>
+<title>$page_title · Huddle</title>
+<link rel="preload" href="/fonts/hanken-grotesk-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face{font-family:"Hanken Grotesk";src:url(/fonts/hanken-grotesk-latin-wght-normal.woff2) format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:"Source Serif 4";src:url(/fonts/source-serif-4-latin-wght-normal.woff2) format("woff2");font-weight:200 900;font-display:swap}
+@font-face{font-family:"Source Serif 4";src:url(/fonts/source-serif-4-latin-wght-italic.woff2) format("woff2");font-weight:200 900;font-style:italic;font-display:swap}
 :root{
---bg:#f7f6f2; --surface:#ffffff; --surface-2:#faf9f6; --ink:#141a17; --muted:#5d6a63;
---line:#e7e4da; --line-strong:#d9d5c8; --accent:#177a55; --accent-soft:#e5f1ea;
---ok:#17763b; --warn:#a15c07; --bad:#b3261e; --mark:#ffe9a8;
---sp0:#0e7c86; --sp1:#a9661a; --sp2:#7257b8; --sp3:#b84a72; --sp4:#2a74b8; --sp5:#5b8a1c; --sp6:#b85a2a; --sp7:#1a8a8a;
+--bg:#eef1ee; --surface:#ffffff; --surface-2:#f5f7f4; --ink:#14201a; --muted:#59665f;
+--line:#dfe4df; --line-strong:#c9d1ca; --accent:#1f7a55; --accent-soft:#e3f0e9;
+--hl:#f6d34a; --hl-soft:#fbeeb0; --hot:#7a5200; --hot-soft:#fbeeb0;
+--rail:#0f2b21; --rail2:#183d2f; --railink:#d3e6dc; --railmute:#86a698;
+--ok:#17763b; --warn:#a15c07; --bad:#b3261e; --mark:#fbeeb0;
+--sp0:#3b6fd8; --sp1:#d2553a; --sp2:#8a5cd6; --sp3:#1e9a78; --sp4:#c2457e; --sp5:#b88a12; --sp6:#2b8fb0; --sp7:#6b8f1f;
+--sans:"Hanken Grotesk",system-ui,-apple-system,"Segoe UI",sans-serif; --serif:"Source Serif 4",Georgia,serif;
 --shadow:0 1px 2px rgba(18,26,22,.05), 0 8px 24px rgba(18,26,22,.04);
---r-sm:9px; --r-md:14px; --r-lg:20px;
+--r-sm:9px; --r-md:14px; --r-lg:18px;
 }
 html.dark{
---bg:#0d1210; --surface:#151b18; --surface-2:#1b231f; --ink:#e9ece9; --muted:#94a29a;
---line:#252e29; --line-strong:#334038; --accent:#43c08c; --accent-soft:rgba(67,192,140,.14);
---ok:#4ade80; --warn:#fbbf24; --bad:#f87171; --mark:rgba(255,233,168,.22);
---sp0:#43c5cf; --sp1:#e0a45c; --sp2:#a98ef0; --sp3:#ef8ab5; --sp4:#6cb4f0; --sp5:#a3d45e; --sp6:#f0956a; --sp7:#4fd0d0;
+--bg:#0b1310; --surface:#141d19; --surface-2:#1a2520; --ink:#e6ece8; --muted:#93a29a;
+--line:#24302a; --line-strong:#33413a; --accent:#52c99a; --accent-soft:rgba(82,201,154,.14);
+--hl:#e9c53c; --hl-soft:rgba(233,197,60,.24); --hot:#f0cf5a; --hot-soft:rgba(233,197,60,.24);
+--rail:#08140f; --rail2:#11271d; --railink:#d3e6dc; --railmute:#7f9b8c;
+--ok:#4ade80; --warn:#fbbf24; --bad:#f87171; --mark:rgba(233,197,60,.24);
+--sp0:#7aa2f0; --sp1:#ee8467; --sp2:#b08ef0; --sp3:#4fc9a1; --sp4:#ea7fb0; --sp5:#dcb446; --sp6:#5fbad8; --sp7:#9cc152;
 --shadow:0 1px 2px rgba(0,0,0,.25), 0 10px 30px rgba(0,0,0,.20);
 }
 *{box-sizing:border-box}
-body{margin:0;overflow-x:hidden;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow-wrap:break-word;transition:background .18s,color .18s}
+body{margin:0;overflow-x:hidden;background:var(--bg);color:var(--ink);font:15.5px/1.6 var(--sans);font-variant-numeric:tabular-nums;overflow-wrap:break-word;transition:background .18s,color .18s}
 a{color:var(--accent)}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
 h1{font-size:24px;line-height:1.25;letter-spacing:-.015em;margin:0;font-weight:720}
@@ -1215,22 +2281,30 @@ h2{font-size:18px;margin:0;font-weight:700;letter-spacing:-.01em}
 .strike{text-decoration:line-through;opacity:.55}
 
 /* ---------- shell ---------- */
-.shell{display:grid;grid-template-columns:236px minmax(0,1fr);min-height:100vh}
-.rail{background:var(--surface);border-right:1px solid var(--line);padding:16px 12px;display:flex;flex-direction:column;position:sticky;top:0;height:100vh}
-.logo{display:flex;align-items:center;gap:10px;font-weight:750;font-size:17px;padding:4px 10px 18px;letter-spacing:-.01em}
-.logo .dot{width:28px;height:28px;border-radius:10px;background:linear-gradient(140deg,var(--accent),#63cfa1);display:grid;place-items:center;color:#fff;font-size:13px;font-weight:800}
+.shell{display:grid;grid-template-columns:224px minmax(0,1fr);min-height:100vh}
+.rail{background:var(--rail);color:var(--railink);padding:16px 12px;display:flex;flex-direction:column;position:sticky;top:0;height:100vh}
+.logo{display:flex;align-items:center;gap:10px;font-weight:750;font-size:17px;padding:4px 8px 18px;letter-spacing:-.01em;color:#fff}
+.logo .dot{width:28px;height:28px;border-radius:9px;background:linear-gradient(135deg,#3fbf8a,#1c7a57);display:grid;place-items:center;color:#fff;font-size:13px;font-weight:800}
 .rail nav{display:flex;flex-direction:column;gap:2px}
-.rail nav a{display:flex;align-items:center;gap:10px;padding:9px 11px;border-radius:10px;color:var(--muted);text-decoration:none;font-weight:560;font-size:14px}
+.rail nav a{display:flex;align-items:center;gap:10px;padding:9px 11px;border-radius:9px;color:var(--railink);text-decoration:none;font-weight:500;font-size:14px}
 .rail nav a svg{opacity:.8}
-.rail nav a:hover{background:var(--surface-2);color:var(--ink)}
-.rail nav a.on{background:var(--accent-soft);color:var(--accent)}
+.rail nav a:hover{background:var(--rail2);color:#fff}
+.rail nav a.on{background:#1f4a39;color:#fff}
 .rail nav a.on svg{opacity:1}
-.cnt{margin-left:auto;background:var(--line);border-radius:99px;font-size:11px;font-weight:650;padding:1px 7px;color:var(--ink)}
-.rail nav a.on .cnt{background:var(--accent);color:#fff}
+.cnt{margin-left:auto;background:var(--rail2);border-radius:99px;font-size:11px;font-weight:650;padding:1px 7px;color:var(--railink)}
+.rail nav a.on .cnt{background:var(--hot);color:#fff}
 .rail-foot{margin-top:auto;display:flex;flex-direction:column;gap:10px}
-.drop{border:1.5px dashed var(--line-strong);border-radius:var(--r-md);padding:14px;font-size:12.5px;color:var(--muted);text-align:center;line-height:1.5}
-.drop b{color:var(--ink)}
-.locality{font-size:11.5px;color:var(--muted);text-align:center;letter-spacing:.02em}
+.addform{margin:0}
+.addbtn{display:block;border:1px dashed #2f5546;border-radius:12px;padding:12px;font-size:12.5px;color:var(--railmute);text-align:center;line-height:1.45;cursor:pointer}
+.addbtn b{display:block;color:#fff;font-weight:600;font-size:14px;margin-bottom:2px}
+.addbtn:hover{border-color:#3fbf8a;color:var(--railink)}
+.addbtn input[type=file]{display:none}
+.who{font-size:13px;font-weight:650;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.logout{margin:0}
+.signout{border:0;background:transparent;color:var(--muted);font:650 13px/1 var(--sans);cursor:pointer;padding:4px 2px}
+.signout:hover{color:var(--ink)}
+.uploadcard input[type=file]{max-width:100%;font-size:13.5px}
+.locality{font-size:11.5px;color:var(--railmute);text-align:center;letter-spacing:.02em}
 .top{display:flex;gap:12px;align-items:center;padding:12px 28px;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--bg) 86%,transparent);backdrop-filter:blur(10px);position:sticky;top:0;z-index:6}
 .top .ctx{font-weight:650;font-size:14px;color:var(--muted);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pill{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:8px 12px;color:var(--muted);font-size:13.5px;flex:1;max-width:420px;cursor:pointer;display:flex;align-items:center;gap:8px;margin-left:auto}
@@ -1240,9 +2314,10 @@ h2{font-size:18px;margin:0;font-weight:700;letter-spacing:-.01em}
 .mobile-only{display:none}
 .top .btn{margin-left:6px}
 main{padding:24px 28px 90px;max-width:1120px;margin:0 auto;width:100%}
-.mobilenav{display:none;gap:6px;overflow-x:auto;padding:8px 12px;border-bottom:1px solid var(--line);background:var(--bg);scrollbar-width:none}
-.mobilenav a{white-space:nowrap;padding:6px 14px;border-radius:99px;border:1px solid var(--line);color:var(--muted);text-decoration:none;font-size:13px;font-weight:600;background:var(--surface)}
-.mobilenav a.on{background:var(--accent-soft);color:var(--accent);border-color:transparent}
+.mobilenav{display:none;position:fixed;left:0;right:0;bottom:0;z-index:30;gap:0;padding:6px 6px 8px;border-top:1px solid var(--line);background:var(--surface);box-shadow:0 -6px 24px rgba(18,26,22,.06)}
+.mobilenav a{flex:1;display:flex;flex-direction:column;align-items:center;gap:2px;padding:5px 2px;border-radius:8px;color:var(--muted);text-decoration:none;font-size:10.5px;font-weight:600;background:none;white-space:nowrap}
+.mobilenav a span{font-size:16px;line-height:1.2}
+.mobilenav a.on{color:var(--accent);background:var(--accent-soft)}
 
 /* ---------- primitives ---------- */
 .btn{display:inline-flex;align-items:center;gap:7px;padding:8px 13px;border:1px solid var(--line);border-radius:10px;background:var(--surface);cursor:pointer;font-size:13.5px;font-weight:600;color:var(--ink);text-decoration:none;white-space:nowrap;transition:border-color .12s,background .12s,transform .06s}
@@ -1259,10 +2334,10 @@ main{padding:24px 28px 90px;max-width:1120px;margin:0 auto;width:100%}
 input[type=search],input[type=text],select{padding:9px 12px;border:1px solid var(--line);border-radius:10px;font-size:14px;background:var(--surface);color:var(--ink);transition:border-color .12s}
 input:focus,select:focus{border-color:var(--accent);outline:none;box-shadow:0 0 0 3px var(--accent-soft)}
 input.wide{flex:1;min-width:220px}
-label.field{display:block;font-size:12.5px;font-weight:650;color:var(--muted);margin:0 0 6px;letter-spacing:.02em;text-transform:uppercase}
+label.field{display:block;font-size:12.5px;font-weight:650;color:var(--muted);margin:0 0 6px;letter-spacing:.02em}
 .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
 .card,.pane{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-md);padding:18px 20px;margin:14px 0;box-shadow:var(--shadow)}
-.pane h3,.card h3{font-size:12.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:0 0 12px}
+.pane h3,.card h3{font-size:12.5px;font-weight:700;letter-spacing:.06em;color:var(--muted);margin:0 0 12px}
 .sect{display:flex;align-items:center;gap:10px;margin:26px 0 10px}
 .sect h2{font-size:16px;font-weight:700}
 .sect .sub{margin-left:auto}
@@ -1291,7 +2366,7 @@ label.field{display:block;font-size:12.5px;font-weight:650;color:var(--muted);ma
 .hero .lead{color:var(--muted);font-size:14px;margin-top:6px;max-width:64ch}
 .tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:18px 0}
 .tile{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-md);padding:16px 18px;box-shadow:var(--shadow)}
-.tile .l{color:var(--muted);font-size:12px;font-weight:650;text-transform:uppercase;letter-spacing:.05em}
+.tile .l{color:var(--muted);font-size:12px;font-weight:650;letter-spacing:.05em}
 .tile .n{font-size:28px;font-weight:750;letter-spacing:-.02em;margin-top:4px;line-height:1.1}
 .tile .n em{font-style:normal;color:var(--bad);font-size:13px;font-weight:650;letter-spacing:0}
 .tile .hint{font-size:12.5px;color:var(--muted);margin-top:2px}
@@ -1314,8 +2389,9 @@ label.field{display:block;font-size:12.5px;font-weight:650;color:var(--muted);ma
 .pbtn{width:38px;height:38px;border-radius:50%;background:var(--accent);color:#fff;border:none;cursor:pointer;font-size:13px;display:grid;place-items:center;flex:none;transition:filter .12s}
 .pbtn:hover{filter:brightness(1.08)}
 .pbtn.sec{background:var(--surface-2);color:var(--ink);border:1px solid var(--line);width:30px;height:30px;font-size:11px}
-.wave{flex:1;display:flex;align-items:center;gap:2px;height:38px;cursor:pointer;min-width:120px}
-.wave i{flex:1;background:var(--line);border-radius:2px;min-height:3px;transition:background .1s}
+.wave{flex:1;display:flex;align-items:center;gap:1px;height:38px;cursor:pointer;min-width:120px}
+.wave i{flex:1;background:var(--line);border-radius:2px;min-height:3px;min-width:1px;transition:background .1s}
+.player .wave{gap:0}
 .wave i.on{background:var(--accent)}
 .tl{font-variant-numeric:tabular-nums;font-size:12px;color:var(--muted);white-space:nowrap}
 .speed{border:1px solid var(--line);background:var(--surface-2);border-radius:99px;padding:4px 10px;font-size:12px;font-weight:650;cursor:pointer;color:var(--ink)}
@@ -1323,9 +2399,9 @@ label.field{display:block;font-size:12.5px;font-weight:650;color:var(--muted);ma
 .col{min-width:0;display:flex;flex-direction:column}
 .col .pane:first-child{margin-top:0}
 .tr{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-md);box-shadow:var(--shadow);position:sticky;top:76px;max-height:calc(100vh - 100px);display:flex;flex-direction:column;overflow:hidden}
-.tr-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line);background:var(--surface)}
-.tr-head h3{margin:0;font-size:12.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
-.tr-head input{margin-left:auto;max-width:220px;padding:6px 10px;font-size:13px}
+.tr-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line);background:var(--surface);flex-wrap:wrap;row-gap:6px}
+.tr-head h3{margin:0;font-size:12.5px;letter-spacing:.06em;color:var(--muted)}
+.tr-head input{margin-left:auto;max-width:none;flex:1;min-width:110px;padding:6px 10px;font-size:13px}
 .tr-head{flex-wrap:wrap}
 .tr-legend{display:flex;gap:6px;padding:8px 12px;border-bottom:1px solid var(--line);background:var(--surface-2)}
 .legend{border:1px solid var(--line);background:var(--surface);border-radius:99px;padding:2px 10px 2px 4px;font-size:12px;font-weight:600;color:var(--muted);display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap}
@@ -1335,7 +2411,7 @@ label.field{display:block;font-size:12.5px;font-weight:650;color:var(--muted);ma
 .trow:hover{background:var(--surface-2)}
 .trow.now{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}
 .trow.hidden{display:none}
-.trow .ts{font:11.5px ui-monospace,monospace;color:var(--muted);font-variant-numeric:tabular-nums;padding-top:3px}
+.trow .ts{font:12.5px var(--sans);color:var(--muted);font-variant-numeric:tabular-nums;padding-top:3px}
 .trow .txt{font-size:15px;line-height:1.6}
 .spk{border:none;background:none;cursor:pointer;padding:0}
 .tools{position:absolute;right:6px;top:2px;display:none;gap:3px}
@@ -1427,23 +2503,277 @@ pre.transcript{white-space:pre-wrap;font:13px/1.6 ui-monospace,monospace;backgro
 #pal{position:fixed;inset:0;background:rgba(10,14,12,.45);z-index:40;display:grid;place-items:start center;padding-top:12vh;backdrop-filter:blur(2px)}
 #pal[hidden]{display:none}
 .pal{width:min(560px,92vw);background:var(--surface);border:1px solid var(--line);border-radius:var(--r-md);box-shadow:0 24px 70px rgba(0,0,0,.28);overflow:hidden}
-.pal input{width:100%;border:none;outline:none;padding:15px 18px;font:15px system-ui;background:var(--surface);color:var(--ink);border-bottom:1px solid var(--line);box-shadow:none}
+.pal input{width:100%;border:none;outline:none;padding:15px 18px;font:15.5px var(--sans);background:var(--surface);color:var(--ink);border-bottom:1px solid var(--line);box-shadow:none}
 #palr{max-height:52vh;overflow:auto;padding:6px}
-.palgroup{font-size:10.5px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.07em;padding:9px 11px 3px}
+.palgroup{font-size:10.5px;font-weight:700;color:var(--muted);letter-spacing:.07em;padding:9px 11px 3px}
 .palrow{padding:8px 12px;border-radius:9px;cursor:pointer;font-size:14px}
 .palrow:hover,.palrow.sel{background:var(--accent-soft)}
 .toast{position:fixed;bottom:20px;right:20px;background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:11px;font-size:13.5px;opacity:0;transform:translateY(8px);transition:all .18s;z-index:50;pointer-events:none;box-shadow:0 10px 30px rgba(0,0,0,.2)}
 .toast.on{opacity:1;transform:none}
+.dropzone{position:fixed;inset:0;z-index:80;display:none;place-items:center;background:rgba(14,40,30,.52);backdrop-filter:blur(4px)}
+.dropzone.on{display:grid}
+.dropzone div{background:var(--surface);border:2px dashed var(--accent);border-radius:18px;padding:34px 48px;text-align:center;box-shadow:0 24px 70px rgba(0,0,0,.25)}
+.dropzone b{display:block;font-size:20px;margin-bottom:4px}
+.dropzone span{color:var(--muted);font-size:13.5px}
 .notice{border-left:3px solid var(--warn);background:color-mix(in srgb,var(--warn) 8%,transparent);padding:11px 14px;border-radius:9px;margin:12px 0;font-size:13.5px}
 .sk{background:var(--surface-2);border-radius:7px;height:11px;position:relative;overflow:hidden;margin:7px 0}
 .sk::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(128,128,128,.13),transparent);animation:sh 1.2s infinite}
 @keyframes sh{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
+
+/* ---------- today ---------- */
+.mhead{display:flex;justify-content:space-between;gap:16px;align-items:flex-start;flex-wrap:wrap}
+.mhead .actions{display:flex;gap:8px;flex-shrink:0;flex-wrap:wrap}
+.needs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:18px 0}
+.need{padding:14px 16px;display:flex;flex-direction:column;gap:7px;margin:0;border-left:3px solid var(--hot)}
+.need .k{font-size:12px;font-weight:700;color:var(--hot);letter-spacing:.02em}
+.need .k.g{color:var(--accent)}
+.need p{margin:0;font-size:14.5px;font-weight:600;line-height:1.4}
+.need .meta{font-size:12.5px;color:var(--muted);display:flex;align-items:center;gap:6px}
+.need .row{margin-top:auto;gap:6px;flex-wrap:wrap;display:flex}
+.need .row>.btn{flex:0 0 auto}
+.feat{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);overflow:hidden;padding:0;margin:18px 0}
+.feat .l{padding:20px;display:flex;flex-direction:column;gap:10px}
+.feat .r{background:var(--surface-2);padding:20px;display:flex;flex-direction:column;gap:8px;border-left:1px solid var(--line)}
+.feat h3{font-size:21px;letter-spacing:-.02em;line-height:1.2}
+.feat h3 a{color:var(--ink);text-decoration:none}
+.feat h3 a:hover{color:var(--accent)}
+.feat blockquote{margin:0;font-size:15.5px;line-height:1.5;font-weight:500}
+.feat .meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:13px;color:var(--muted)}
+.dec{display:flex;gap:9px;align-items:flex-start;font-size:14px;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:var(--surface)}
+.dec .tick{color:var(--accent);font-weight:800;line-height:1.4}
+.yoursline{font-size:14px;padding:4px 0;color:var(--ink)}
+.sec{font-size:13px;font-weight:700;display:flex;justify-content:space-between;align-items:baseline;gap:10px;letter-spacing:.01em;color:var(--ink);margin-bottom:4px}
+.sec span{font-weight:500;color:var(--muted);font-size:12.5px}
+.queuebar{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);padding:2px 2px 0}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--accent);flex:none;box-shadow:0 0 0 3px var(--accent-soft)}
+.chip.hot{background:var(--hot-soft);color:var(--hot);border-color:transparent}
+.chip.g{background:var(--accent-soft);color:var(--accent);border-color:transparent}
+.mlist{padding:0;overflow:hidden}
+.wk{font-size:12px;font-weight:700;color:var(--muted);padding:12px 16px 5px;border-top:1px solid var(--line);background:var(--surface-2);letter-spacing:.02em}
+.wk:first-child{border-top:0}
+.wk.hot{color:var(--hot)}
+.li{display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:14px;align-items:center;padding:12px 16px;border-top:1px solid var(--line);font-size:14.5px;text-decoration:none;color:var(--ink)}
+.li:first-child{border-top:0}
+.li:hover{background:var(--surface-2)}
+.li .t{font-weight:600;min-width:0}
+.li .t small{display:block;font-weight:400;color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+.li .meta{color:var(--muted);font-size:12.5px;white-space:nowrap}
+.wave.mini{height:30px;gap:1px;min-width:0;width:100%;cursor:default;flex:none}
+.wave.mini i{min-height:2px}
+
+/* ---------- menus ---------- */
+.menu{position:relative;display:inline-block}
+.menu summary{list-style:none}
+.menu summary::-webkit-details-marker{display:none}
+.menubody{position:absolute;right:0;top:calc(100% + 6px);z-index:20;min-width:190px;background:var(--surface);border:1px solid var(--line);border-radius:11px;box-shadow:0 14px 40px rgba(18,26,22,.16);padding:5px;display:flex;flex-direction:column;gap:1px}
+.menuitem{border:0;background:none;text-align:left;padding:8px 10px;border-radius:7px;font:600 13.5px/1.3 var(--sans);color:var(--ink);cursor:pointer;text-decoration:none;display:block;width:100%}
+.menuitem:hover{background:var(--surface-2)}
+.menuitem.danger{color:var(--bad)}
+.iconmenu{font-size:18px;line-height:1}
+
+/* ---------- meeting tabs ---------- */
+.mgrid{grid-template-columns:minmax(0,1fr) minmax(0,1.1fr)}
+.mpane{padding:0;overflow:hidden}
+.mpane .pane{border:0;box-shadow:none;margin:0;padding:16px 18px}
+.tabseg{margin:12px 14px 0;width:max-content;max-width:calc(100% - 28px)}
+.seg{display:flex;gap:4px;background:var(--surface-2);padding:4px;border-radius:10px;flex-wrap:wrap}
+.segbtn{border:0;background:none;padding:6px 12px;border-radius:7px;font:600 13.5px var(--sans);color:var(--muted);cursor:pointer;text-decoration:none;white-space:nowrap}
+.segbtn.on{background:var(--surface);color:var(--ink);box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.tabpane{display:none;padding:14px 18px 18px;flex-direction:column;gap:10px}
+.tabpane.on{display:flex}
+.tabpane .pane{padding:10px 0}
+.namebanner{display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:var(--hot-soft);padding:10px 12px;font-size:13.5px;border-bottom:1px solid var(--line)}
+.namebanner .nbtext{flex:1;min-width:140px}
+.namebanner .nbact{display:flex;gap:6px;align-items:center;flex-wrap:wrap;flex-basis:100%;justify-content:flex-end}
+.namebanner .btn{min-height:30px;padding:4px 9px;font-size:12px}
+.tr .player{border:0;border-radius:0;box-shadow:none;margin:0;padding:11px 12px;border-bottom:1px solid var(--line)}
+.chip.series{background:var(--accent-soft);color:var(--accent);border-color:transparent}
+.chipx{border:0;background:none;color:inherit;cursor:pointer;font-size:13px;padding:0 0 0 4px;line-height:1}
+.chipx:hover{color:var(--bad)}
+.ownerchip{border:0;background:none;color:var(--muted);font:600 12px var(--sans);display:inline-flex;align-items:center;gap:5px;cursor:pointer;padding:0}
+.ownerchip:hover{color:var(--accent)}
+
+/* ---------- tasks ---------- */
+.task{display:grid;grid-template-columns:24px minmax(0,1fr) auto;gap:11px;align-items:start;padding:11px 16px;border-top:1px solid var(--line);font-size:14.5px}
+.task:first-child{border-top:0}
+.task:hover{background:var(--surface-2)}
+.task .cbx{border-radius:50%;width:19px;height:19px}
+.task .tt{min-width:0}
+.task .tasktext{font-weight:500;line-height:1.45}
+.task .taskmeta{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:3px;font-size:12.5px;color:var(--muted)}
+.task .taskmeta .src{max-width:100%}
+.task .taskright{display:flex;gap:7px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+.dueinput{border:1px solid transparent;background:transparent;padding:3px 4px;font-size:12px;border-radius:6px;color:var(--muted);max-width:118px;opacity:0;width:0;min-width:0}
+.task:hover .dueinput,.dueinput:focus{opacity:1;width:auto;min-width:112px;border-color:var(--line);background:var(--surface)}
+.notask{border:0;background:none;color:var(--muted);font-size:12px;cursor:pointer;opacity:0;transition:opacity .12s;padding:2px 4px}
+.task:hover .notask,.notask:focus-visible{opacity:1}
+.notask:hover{color:var(--bad)}
+.task.done .tasktext{text-decoration:line-through;opacity:.55}
+
+/* ---------- ask ---------- */
+.askg{display:grid;grid-template-columns:200px minmax(0,1fr);gap:20px;align-items:start}
+.hist{display:flex;flex-direction:column;gap:2px;font-size:13.5px;position:sticky;top:76px}
+.hist b{font-size:11px;color:var(--muted);font-weight:700;padding:0 8px 6px;letter-spacing:.07em}
+.hist a{border-radius:8px;padding:8px;color:var(--muted);text-decoration:none;line-height:1.4}
+.hist a:hover,.hist a.on{background:var(--surface);color:var(--ink);box-shadow:var(--shadow)}
+.askmain{display:flex;flex-direction:column;gap:10px;min-width:0}
+.qbox{display:flex;align-items:center;gap:10px;padding:7px 8px 7px 15px;margin:0;border-radius:14px}
+.qbox input{flex:1;border:0;background:none;font:inherit;font-size:15.5px;color:var(--ink);outline:0;min-height:34px;box-shadow:none}
+.qbox .pbtn{width:36px;height:36px;font-size:13px}
+.scope{display:flex;gap:6px;flex-wrap:wrap}
+.scope .scope{border:1px solid var(--line);background:var(--surface);border-radius:99px;padding:4px 12px;font-size:13px;font-weight:600;min-height:30px;color:var(--muted);text-decoration:none}
+.scope .scope.on{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+.asked{font-size:12.5px;color:var(--muted);margin:2px 2px 0}
+.ans{padding:18px 20px;font-size:15.5px;line-height:1.7;white-space:normal}
+.ans p{margin:0 0 12px}
+.ans p:last-child{margin-bottom:0}
+sup.c{display:inline-grid;place-items:center;min-width:18px;height:18px;border-radius:5px;background:var(--accent-soft);color:var(--accent);font-size:10.5px;font-weight:700;margin-left:2px;vertical-align:3px;padding:0 4px;line-height:1}
+sup.c a{color:inherit;text-decoration:none}
+.srcs{display:flex;flex-direction:column;gap:7px;border-top:1px solid var(--line);padding-top:12px;margin-top:14px}
+.srcs .src{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:10px;align-items:center;font-size:13.5px}
+.srcs .src .n{font-size:12px;font-weight:700;color:var(--accent)}
+.srcs .src b{font-weight:600}
+.srcs .src q{color:var(--muted);font-style:normal;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12.5px}
+.srcs .mini{width:30px;height:30px;border-radius:50%;border:1px solid var(--line);background:var(--surface);display:grid;place-items:center;color:var(--accent);cursor:pointer;font-size:11px}
+.srcs .mini:hover{border-color:var(--accent)}
+.follow{display:flex;gap:7px;flex-wrap:wrap}
+.follow .chip{border-style:dashed;background:none}
+.recent{display:flex;gap:6px;flex-wrap:wrap;justify-content:center;margin-top:14px}
+.recent b{width:100%;font-size:11px;letter-spacing:.07em;color:var(--muted)}
+.recent .chip{border-style:solid}
+
+/* ---------- people / series ---------- */
+.peoplegrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:16px 0}
+.personcard{display:flex;gap:12px;align-items:flex-start;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-md);padding:15px;box-shadow:var(--shadow);text-decoration:none;color:var(--ink);transition:border-color .12s,transform .1s}
+.personcard:hover{border-color:var(--line-strong);transform:translateY(-1px)}
+.personcard .pname{font-weight:700;font-size:15px;line-height:1.3}
+.ph{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+.ph .av{width:56px;height:56px;font-size:18px}
+.cols3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:16px 0}
+.stat{padding:14px 16px;margin:0}
+.stat b{font-size:25px;font-weight:750;display:block;letter-spacing:-.02em;line-height:1.1}
+.stat b.hot{color:var(--hot)}
+.stat span{font-size:12.5px;color:var(--muted)}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start}
+.personrow{display:grid;grid-template-columns:8px minmax(0,1fr) auto;gap:9px;align-items:start;padding:9px 0;border-bottom:1px dashed var(--line);font-size:13.5px}
+.personrow:last-child{border-bottom:0}
+.personrow b{font-weight:600;line-height:1.4}
+.dotline{width:7px;height:7px;border-radius:50%;background:var(--accent);margin-top:7px}
+.email{white-space:pre-wrap;font:14px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--surface-2);border:1px solid var(--line);border-radius:11px;padding:16px;margin:0}
+
+
+/* ---------- identity: ribbon, highlighter, reading type ---------- */
+button,input,select,textarea{font-family:inherit}
+html.dark .btn.primary,html.dark .pbtn{color:#06231a}
+.mobilenav a svg{width:19px;height:19px}
+h1{font-size:28px;font-weight:780;letter-spacing:-.025em;line-height:1.12}
+.pane h3,.card h3,.tr-head h3{text-transform:none;letter-spacing:-.005em;font-size:15px;color:var(--ink);font-weight:720}
+label.field{text-transform:none;letter-spacing:0;font-size:13.5px;color:var(--ink)}
+.palgroup,.hist b,.recent b,.tile .l{text-transform:none;letter-spacing:0;font-size:13px}
+.sec{font-size:14px}
+.top{display:none}
+.mark{display:inline-flex;gap:2px;height:16px;align-items:stretch}
+.mark i{width:6px;border-radius:2px}
+.mark i:nth-child(1){height:60%;align-self:flex-end}.mark i:nth-child(3){height:80%;align-self:center}
+.logo .dot{display:none}
+.railsearch{display:flex;align-items:center;gap:8px;width:100%;background:var(--rail2);border:0;border-radius:9px;padding:9px 10px;color:var(--railmute);font:500 14px var(--sans);cursor:pointer;margin:0 0 12px;text-align:left}
+.railsearch:hover{color:#fff}
+.railsearch .kbd{margin-left:auto;background:none;border-color:#2b4b3e;color:var(--railmute)}
+.rail nav a.on .cnt{background:var(--hl);color:#1c1600}
+.acct{display:flex;align-items:center;gap:6px;padding:4px 4px 0}
+.acct a{color:var(--railink);text-decoration:none;font-size:13.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.acct a:hover{color:#fff}
+.acct .iconbtn{color:var(--railmute)}
+.acct .iconbtn:hover{background:var(--rail2);color:#fff}
+.locality{letter-spacing:0;font-size:12px}
+mark{background:var(--hl-soft);color:inherit;border-radius:3px;padding:0 .2em;box-decoration-break:clone;-webkit-box-decoration-break:clone}
+mark.bad{background:color-mix(in srgb,var(--bad) 16%,transparent)}
+.chip.hot{background:var(--hl-soft);color:var(--ink);border-color:transparent}
+.hero{margin:6px 0 18px}
+.hero .lead{font-size:16px;margin-top:6px}
+.todo{padding:0;overflow:hidden}
+.todo-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px;align-items:center;padding:14px 18px;border-top:1px solid var(--line)}
+.todo-row:first-child{border-top:0}
+.todo-text{font-size:15.5px;line-height:1.5;font-weight:500}
+.todo-text .av{margin-right:2px}
+.todo-text small{display:block;color:var(--muted);font-size:13.5px;font-weight:400;margin-top:2px}
+.todo-acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+.btn.mini{padding:6px 11px;font-size:13px}
+.ribbon{display:flex;gap:0;height:8px;border-radius:4px;overflow:hidden;width:100%;background:var(--surface-2)}
+.ribbon i{display:block;height:100%;flex:none}
+.ribbon.big{height:24px;border-radius:7px;margin:14px 0 6px;gap:1px}
+@media(prefers-reduced-motion:no-preference){
+.ribbon.draw{clip-path:inset(0 100% 0 0);animation:draw 1.1s cubic-bezier(.2,.7,.2,1) .15s forwards}
+@keyframes draw{to{clip-path:inset(0 0 0 0)}}
+}
+.rlegend{display:flex;gap:14px;flex-wrap:wrap;font-size:13px;color:var(--muted)}
+.rl{display:inline-flex;align-items:center;gap:6px}
+.rl i{width:9px;height:9px;border-radius:3px}
+.feat{grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);border-radius:var(--r-lg)}
+.feat.solo{grid-template-columns:minmax(0,1fr)}
+.feat .l{padding:24px 26px;gap:4px}
+.feat .r{padding:24px 22px;gap:14px;background:var(--surface-2)}
+.feat .when{font-size:13.5px;color:var(--muted)}
+.feat h3{font-size:27px;font-weight:780;letter-spacing:-.025em;line-height:1.15;margin-top:4px}
+.feat .lede{font-size:16.5px;line-height:1.55;margin:12px 0 16px;max-width:64ch}
+.dl{font-size:14.5px;line-height:1.5}
+.dl b{display:block;font-size:13px;color:var(--muted);font-weight:650;margin-bottom:2px}
+.li{grid-template-columns:minmax(0,1fr) 150px auto}
+.li .hide{display:block}
+.li .meta{justify-self:end}
+.wk{background:none;font-size:13px;letter-spacing:0}
+.mlist .wk{background:var(--surface-2)}
+.texttabs{display:flex;gap:22px;padding:14px 20px 0;border-bottom:1px solid var(--line)}
+.texttabs button{border:0;background:none;padding:0 0 11px;font:650 15px var(--sans);color:var(--muted);cursor:pointer;display:inline-flex;gap:6px;align-items:center}
+.texttabs button span{font-size:12px;background:var(--surface-2);border-radius:99px;padding:0 7px;color:var(--muted)}
+.texttabs button:hover{color:var(--ink)}
+.texttabs button.on{color:var(--ink);box-shadow:inset 0 -2px var(--ink)}
+.tabpane{padding:18px 22px 22px}
+.tabpane .lead{font-size:19px;font-weight:720;line-height:1.4;letter-spacing:-.012em;margin:0 0 14px}
+.points{margin:0 0 16px;padding:0;list-style:none;display:flex;flex-direction:column;gap:10px}
+.points li{position:relative;padding-left:18px;font-family:var(--serif);font-size:16.5px;line-height:1.6}
+.points li::before{content:"";position:absolute;left:2px;top:.72em;width:6px;height:6px;border-radius:50%;background:var(--accent)}
+.summary p{font-family:var(--serif);font-size:17px;line-height:1.66;max-width:64ch}
+.fullbrief{margin-top:14px;border-top:1px solid var(--line);padding-top:12px}
+.fullbrief .summary{margin-top:12px}
+.headline{font-weight:650}
+.metabar{font-size:14px;display:block}
+.wave.spk i{opacity:.38}
+.wave.spk i.on{opacity:1}
+.wave.spk i.quiet,.wave.spk i.on.quiet{background:var(--line-strong)}
+.wave.spk i.sp0,.wave.spk i.on.sp0{background:var(--sp0)}.wave.spk i.sp1,.wave.spk i.on.sp1{background:var(--sp1)}
+.wave.spk i.sp2,.wave.spk i.on.sp2{background:var(--sp2)}.wave.spk i.sp3,.wave.spk i.on.sp3{background:var(--sp3)}
+.wave.spk i.sp4,.wave.spk i.on.sp4{background:var(--sp4)}.wave.spk i.sp5,.wave.spk i.on.sp5{background:var(--sp5)}
+.wave.spk i.sp6,.wave.spk i.on.sp6{background:var(--sp6)}.wave.spk i.sp7,.wave.spk i.on.sp7{background:var(--sp7)}
+.wave.spk i{border-radius:1px}
+.pbtn{background:var(--ink);color:var(--surface)}
+.namebanner{background:var(--hl-soft)}
+.mgroup{display:flex;justify-content:space-between;gap:12px;padding:12px 16px 4px;font-size:13.5px;font-weight:650;color:var(--muted);text-decoration:none;border-top:1px solid var(--line)}
+.mgroup span{font-weight:500}
+.mgroup:hover{color:var(--accent)}
+.mgroup + .task{border-top:0}
+.plist{padding:0;overflow:hidden}
+.prow{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:14px;align-items:center;padding:12px 18px;border-top:1px solid var(--line);color:var(--ink);text-decoration:none}
+.prow:first-child{border-top:0}
+.prow:hover{background:var(--surface-2)}
+.prow .av.lg{width:34px;height:34px;font-size:12px;border:0}
+.pn b{display:block;font-size:15.5px;font-weight:700}
+.pn small{color:var(--muted);font-size:13.5px}
+.owes{font-size:14px;font-weight:600}
+.need{border-left:0}
+.stat b.hot{color:var(--ink)}
 
 /* ---------- responsive ---------- */
 @media(max-width:1080px){
 .mgrid{grid-template-columns:1fr}
 .tr{position:static;max-height:70vh}
 .col{display:block}
+.needs{grid-template-columns:repeat(2,minmax(0,1fr))}
+.feat{grid-template-columns:1fr}
+.feat .r{border-left:0;border-top:1px solid var(--line)}
+.peoplegrid{grid-template-columns:repeat(2,minmax(0,1fr))}
+.askg{grid-template-columns:1fr}
+.hist{display:none}
 }
 @media(max-width:960px){
 .top .btn{display:none}
@@ -1458,14 +2788,13 @@ pre.transcript{white-space:pre-wrap;font:13px/1.6 ui-monospace,monospace;backgro
 .rail{display:none}
 .brand{display:block}
 .mobilenav{display:flex}
-main{padding:16px 14px 80px}
+main{padding:16px 14px 92px}
 h1{font-size:20px}
 .top{padding:9px 12px}
 .top .ctx{display:none}
 .pill{max-width:none;margin-left:auto}
 .hero{flex-direction:column;align-items:flex-start;gap:6px}
-.tiles{grid-template-columns:1fr 1fr;gap:10px}
-.tile:last-child{grid-column:span 2}
+.needs{grid-template-columns:1fr}
 .mcards{grid-template-columns:1fr}
 .mcard{min-height:0}
 .pagehead{flex-direction:column;gap:12px}
@@ -1478,8 +2807,6 @@ h1{font-size:20px}
 .trow .txt{font-size:14.5px}
 .bubble,.chat .bubble.q{max-width:94%}
 .def{grid-template-columns:96px 1fr}
-.trow-task{flex-wrap:wrap}
-.trow-task .src{max-width:100%;margin-left:0}
 .metabar .sep{display:none}
 .row.topics{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;padding-bottom:2px}
 .row.topics::-webkit-scrollbar{display:none}
@@ -1488,38 +2815,77 @@ h1{font-size:20px}
 .wave i:nth-child(4n+2),.wave i:nth-child(4n+3),.wave i:nth-child(4n+4){display:none}
 .player .tl{padding:0 1px}
 .tr-legend{overflow-x:auto;scrollbar-width:none;flex-wrap:nowrap}
+.li{grid-template-columns:minmax(0,1fr) auto;gap:8px}
+.li .hide{display:none}
+.task{grid-template-columns:22px minmax(0,1fr);gap:9px}
+.task .taskright{grid-column:2;justify-content:flex-start}
+.dueinput{opacity:1;width:auto;min-width:112px;border-color:var(--line);background:var(--surface)}
+.notask{opacity:1}
+.cols3{grid-template-columns:1fr}
+.two{grid-template-columns:1fr}
+.peoplegrid{grid-template-columns:1fr}
+.mhead .actions{width:100%}
+.askbar{max-width:none}
+}
+@media(max-width:640px){
+.feat .l,.feat .r{padding:15px}
+.mlist .li{padding:11px 12px}
+.wk{padding-left:12px;padding-right:12px}
+.mpane .pane{padding:14px}
+.tabpane{padding:12px 14px 16px}
+.namebanner{padding:9px 10px}
+.namebanner .nbact{width:100%}
+.peoplegrid{grid-template-columns:1fr}
+}
+@media(max-width:960px){
+.top{display:flex;align-items:center;gap:6px}
+.top .brand{display:flex;align-items:center;gap:8px;margin-right:auto}
+.li{grid-template-columns:minmax(0,1fr) auto}
+.li .hide{display:none}
+.todo-row{grid-template-columns:minmax(0,1fr)}
+.todo-acts{justify-content:flex-start}
+.feat .l,.feat .r{padding:18px}
+.feat h3{font-size:22px}
+.texttabs{padding:12px 14px 0}
+.tabpane{padding:14px}
+h1{font-size:23px}
 }
 </style></head><body>
 <div class="shell">
 <aside class="rail">
-<div class="logo"><span class="dot">H</span> Huddle</div>
+<div class="logo"><span class="mark" aria-hidden="true"><i class="sp4"></i><i class="sp0"></i><i class="sp3"></i></span> Huddle</div>
+<button class="railsearch" type="button" onclick="document.getElementById('pal').hidden=false;document.getElementById('palq').focus()"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>Search or ask<span class="kbd">⌘K</span></button>
 <nav>
-<a href="/" class="$on_home"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/></svg> Home</a>
+<a href="/" class="$on_home"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/></svg> Today</a>
 <a href="/tasks" class="$on_tasks"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 12l5 5L20 6"/></svg> Tasks $cnt_tasks</a>
-<a href="/ask" class="$on_ask"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/></svg> Ask Huddle</a>
-<a href="/search" class="$on_search"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg> Search</a>
+<a href="/people" class="$on_people"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="8" r="3"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M16 4a3 3 0 010 6M18 14c2 .8 3 2.8 3 5"/></svg> People</a>
+<a href="/ask" class="$on_ask"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/></svg> Ask</a>
 <a href="/settings" class="$on_settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 00-.1-1l2-1.5-2-3.4-2.3 1a7 7 0 00-1.7-1L14.5 3h-4l-.4 2.5a7 7 0 00-1.7 1l-2.3-1-2 3.4L6 10.5a7 7 0 000 2L4 14l2 3.4 2.3-1a7 7 0 001.7 1l.4 2.5h4l.4-2.5a7 7 0 001.7-1l2.3 1 2-3.4-2-1.5a7 7 0 00.1-1z"/></svg> Settings</a>
 </nav>
 <div class="rail-foot">
-<div class="drop">⬇ <b>Drop a recording</b><br>into <b>Huddle/Inbox</b> in pCloud</div>
-<div class="locality">Local only · nothing leaves this machine</div>
+<form class="addform" method="post" action="/upload" enctype="multipart/form-data">
+<label class="addbtn"><b>+ Add recording</b><span>or drop a file anywhere</span>
+<input type="file" name="file" accept="audio/*,video/*,.mp3,.m4a,.wav,.mp4,.mov,.mkv,.webm,.ogg,.opus,.aac,.flac,.wma,.amr,.3gp,.aiff" onchange="if(this.files.length)this.form.submit()"></label>
+</form>
+<div class="acct"><a href="/settings#account" title="$user_email">$user_name</a><button class="iconbtn themebtn" title="Switch light or dark" aria-label="Switch light or dark"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor"/></svg></button></div>
+<div class="locality">Everything stays on this machine</div>
 </div>
 </aside>
 <div style="min-width:0">
 <div class="top">
-<span class="brand">Huddle</span>
-<span class="ctx">$page_title</span>
-<div class="pill" onclick="document.getElementById('pal').hidden=false">⌕ Search or jump… <span class="kbd">⌘K</span></div>
-<a class="btn" href="/ask">✦ Ask</a>
-<a class="iconbtn mobile-only" href="/search" title="Search">⌕</a>
-<button class="iconbtn" id="themebtn" title="Light/dark">◐</button>
+<span class="brand"><span class="mark" aria-hidden="true"><i class="sp4"></i><i class="sp0"></i><i class="sp3"></i></span> Huddle</span>
+<a class="iconbtn" href="/search" title="Search" aria-label="Search"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg></a>
+<form method="post" action="/upload" enctype="multipart/form-data" style="margin:0">
+<label class="iconbtn" title="Add recording" aria-label="Add recording">＋<input type="file" name="file" accept="audio/*,video/*,.mp3,.m4a,.wav,.mp4,.mov,.mkv,.webm,.ogg,.opus" style="display:none" onchange="if(this.files.length)this.form.submit()"></label>
+</form>
+<button class="iconbtn themebtn" title="Switch light or dark" aria-label="Switch light or dark"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor"/></svg></button>
 </div>
 <nav class="mobilenav">
-<a href="/" class="$on_home">◷ Home</a>
-<a href="/tasks" class="$on_tasks">✓ Tasks</a>
-<a href="/ask" class="$on_ask">✦ Ask</a>
-<a href="/search" class="$on_search">⌕ Search</a>
-<a href="/settings" class="$on_settings">⚙ Settings</a>
+<a href="/" class="$on_home"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/></svg> Today</a>
+<a href="/tasks" class="$on_tasks"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 12l5 5L20 6"/></svg> Tasks</a>
+<a href="/people" class="$on_people"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M16 4a3 3 0 010 6M18 14c2 .8 3 2.8 3 5"/></svg> People</a>
+<a href="/ask" class="$on_ask"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/></svg> Ask</a>
+<a href="/settings" class="$on_settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 00-.1-1l2-1.5-2-3.4-2.3 1a7 7 0 00-1.7-1L14.5 3h-4l-.4 2.5a7 7 0 00-1.7 1l-2.3-1-2 3.4L6 10.5a7 7 0 000 2L4 14l2 3.4 2.3-1a7 7 0 001.7 1l.4 2.5h4l.4-2.5a7 7 0 001.7-1l2.3 1 2-3.4-2-1.5a7 7 0 00.1-1z"/></svg> Settings</a>
 </nav>
 <main>$body</main>
 </div></div>
@@ -1527,6 +2893,90 @@ h1{font-size:20px}
 <script src="/app.js"></script>
 </body></html>
 """
+
+
+# ---- accounts ---------------------------------------------------------------
+
+SESSION_COOKIE = "huddle"
+
+
+def safe_next(raw):
+    raw = unquote((raw or "").strip())
+    if not raw.startswith("/") or raw.startswith("//") or "\\" in raw or "\n" in raw or "\r" in raw:
+        return "/"
+    return raw
+
+
+def _safe_filename(name):
+    name = os.path.basename(name or "").replace("\x00", "").strip()
+    name = re.sub(r"[^A-Za-z0-9._ -]", "-", name).strip(" .-")
+    return name or "recording.bin"
+
+
+def page_auth(mode, error="", nxt="/"):
+    err = f"<div class='notice'>{esc(error)}</div>" if error else ""
+    if mode == "register":
+        heading, lead = "Create an account", "Your meetings stay on this machine, separate from everyone else's."
+        form = """
+<form method="post" action="/register">
+<label class="field" for="name">Name</label>
+<input id="name" name="name" type="text" autocomplete="name" required>
+<label class="field" for="email">Email</label>
+<input id="email" name="email" type="email" autocomplete="username" required>
+<label class="field" for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="new-password" minlength="6" required>
+<button class="btn primary" type="submit">Create account</button>
+</form>
+<p class="sub">Already have an account? <a href="/login">Sign in</a></p>"""
+    else:
+        heading, lead = "Sign in", "Each person's meetings, tasks, and voice profiles stay private."
+        form = f"""
+<form method="post" action="/login">
+<input type="hidden" name="next" value="{esc(nxt)}">
+<label class="field" for="email">Email</label>
+<input id="email" name="email" type="email" autocomplete="username" required>
+<label class="field" for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required>
+<button class="btn primary" type="submit">Sign in</button>
+</form>
+<p class="sub">New here? <a href="/register">Create an account</a></p>"""
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{heading} · Huddle</title><style>
+:root{{--bg:#f7f6f2;--surface:#fff;--ink:#141a17;--muted:#5d6a63;--line:#e7e4da;--accent:#177a55;--accent-soft:#e5f1ea;--bad:#b3261e;--r-md:14px}}
+html.dark{{--bg:#0d1210;--surface:#151b18;--ink:#e9ece9;--muted:#94a29a;--line:#252e29;--accent:#43c08c;--accent-soft:rgba(67,192,140,.14)}}
+*{{box-sizing:border-box}}
+body{{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,sans-serif;padding:24px}}
+.card{{width:min(420px,100%);background:var(--surface);border:1px solid var(--line);border-radius:var(--r-md);padding:28px 24px;box-shadow:0 8px 24px rgba(18,26,22,.05)}}
+.logo{{display:flex;align-items:center;gap:10px;font-weight:750;margin-bottom:18px}}
+.dot{{width:28px;height:28px;border-radius:10px;background:linear-gradient(140deg,var(--accent),#63cfa1);display:grid;place-items:center;color:#fff;font-size:13px;font-weight:800}}
+h1{{font-size:24px;margin:0 0 6px}}
+.sub{{color:var(--muted);font-size:13.5px}}
+.field{{display:block;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted);margin:14px 0 6px}}
+input{{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:10px;font-size:15px;background:var(--surface);color:var(--ink)}}
+input:focus{{border-color:var(--accent);outline:none;box-shadow:0 0 0 3px var(--accent-soft)}}
+.btn{{margin-top:16px;width:100%;padding:10px 14px;border:0;border-radius:10px;background:var(--accent);color:#fff;font-weight:700;font-size:15px;cursor:pointer}}
+.notice{{background:#fde8e6;color:var(--bad);border-radius:10px;padding:10px 12px;margin:0 0 12px;font-size:14px}}
+a{{color:var(--accent)}}
+</style></head><body>
+<div class="card"><div class="logo"><span class="dot">H</span> Huddle</div>
+{err}<h1>{heading}</h1><p class="sub">{lead}</p>{form}
+</div><script>try{{if(localStorage.getItem('huddle-theme')==='dark')document.documentElement.classList.add('dark')}}catch(e){{}}</script>
+</body></html>"""
+
+
+def _spawn(name, fn):
+    """Run fn on a thread that still knows who is signed in."""
+    user_id = store.uid()
+
+    def run():
+        token = store.CURRENT_USER.set(user_id)
+        try:
+            fn()
+        finally:
+            store.CURRENT_USER.reset(token)
+
+    threading.Thread(target=run, name=name, daemon=True).start()
 
 
 # ---- http handler -----------------------------------------------------------
@@ -1547,51 +2997,88 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         path, qs = parsed.path, parse_qs(parsed.query)
+        user = self._attach_user()
         try:
+            if path == "/healthz":
+                return self._send("ok", ctype="text/plain")
+            if path.startswith("/fonts/"):
+                return self._serve_font(path[len("/fonts/"):])
+            if path == "/app.js":
+                js, ctype = page_appjs()
+                return self._send(js, ctype=ctype)
+            if path == "/logout":
+                return self._logout()
+            if path in ("/login", "/register"):
+                if user:
+                    return self._redirect("/")
+                mode = "register" if path == "/register" else "login"
+                nxt = safe_next((qs.get("next") or ["/"])[0]) if mode == "login" else "/"
+                return self._send(page_auth(mode, "", nxt))
+            if not user:
+                return self._redirect("/login?next=" + urllib.parse.quote(safe_next(self.path)))
             if path in ("/", ""):
-                return self._send(page_home())
+                return self._send(page_home(uploaded=(qs.get("uploaded") or [""])[0] == "1"))
             if path == "/tasks":
-                return self._send(page_tasks((qs.get("f", ["open"])[0] or "open")))
+                return self._send(page_tasks((qs.get("f", ["mine"])[0] or "mine")))
+            if path == "/people":
+                return self._send(page_people())
+            if path.startswith("/person/"):
+                return self._send(page_person(path.split("/", 2)[2]))
+            if path == "/series":
+                return self._send(page_series_list())
+            if path.startswith("/series/"):
+                try:
+                    return self._send(page_series(int(path.split("/")[2])))
+                except (ValueError, IndexError):
+                    return self._send(page_shell("<div class='empty'><b>Not found.</b></div>"), code=404)
             if path == "/ask":
                 return self._send(page_ask(qs))
             if path == "/search":
                 return self._send(page_search(qs))
             if path == "/settings":
                 return self._send(page_settings())
-            if path == "/app.js":
-                js, ctype = page_appjs()
-                return self._send(js, ctype=ctype)
             if path == "/palette":
                 return self._send(json.dumps(self.palette(qs.get("q", [""])[0])), ctype="application/json")
             if path.startswith("/recording/"):
                 return self._serve_recording(int(path.split("/")[2]))
             if path.startswith("/clip/"):
                 return self._serve_clip(path)
+            if path.startswith("/meeting/") and path.endswith("/followup"):
+                try:
+                    mid = int(path.split("/")[2])
+                except (ValueError, IndexError):
+                    return self._send(page_shell("<div class='empty'><b>Not found.</b></div>"), code=404)
+                return self._send(page_followup(mid, fresh=(qs.get("fresh") or [""])[0] == "1"))
             if path.startswith("/meeting/"):
                 try:
                     mid = int(path.split("/")[2])
                 except (ValueError, IndexError):
                     return self._send(page_shell("<div class='empty'><b>Not found.</b></div>"), code=404)
                 return self._send(page_meeting(mid))
-            if path == "/healthz":
-                return self._send("ok", ctype="text/plain")
             return self._send(page_shell("<div class='empty'><b>Not found.</b></div>"), code=404)
         except Exception as exc:  # noqa: BLE001
             log.exception("request failed: %s", path)
             return self._send(page_shell(f"<div class='notice'>Something broke: {esc(exc)}</div>"), code=500)
 
     def palette(self, q):
+        user_id = _uid()
         like = f"%{q}%"
-        meetings = store.all_rows(
-            "select id, title, source_name from meetings where title like ? or source_name like ?"
-            " or summary like ? order by id desc limit 5", (like, like, like)) if q else \
-            store.all_rows("select id, title, source_name from meetings order by id desc limit 5")
+        if q:
+            meetings = store.all_rows(
+                "select id, title, source_name from meetings where user_id=? and (title like ? or source_name like ?"
+                " or summary like ?) order by id desc limit 5", (user_id, like, like, like))
+        else:
+            meetings = store.all_rows(
+                "select id, title, source_name from meetings where user_id=? order by id desc limit 5", (user_id,))
         tasks = store.all_rows(
-            "select meeting_id, task from action_items where done=0 and task like ? limit 5", (like,)) if q else []
+            "select a.meeting_id, a.task from action_items a join meetings m on m.id=a.meeting_id"
+            " where a.done=0 and m.user_id=? and a.task like ? limit 5", (user_id, like)) if q else []
         return {"meetings": meetings, "tasks": tasks}
 
     def _serve_recording(self, mid):
         """Stream the archived recording with HTTP Range so seeking works."""
+        if not store.one("select id from meetings where id=? and user_id=?", (mid, store.uid())):
+            return self._send(page_shell("<div class='empty'><b>No recording is archived for this meeting yet.</b></div>"), code=404)
         path = WATCHER.recording_path(mid)
         if not path:
             return self._send(page_shell("<div class='empty'><b>No recording is archived for this meeting yet.</b></div>"), code=404)
@@ -1628,13 +3115,30 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionResetError, BrokenPipeError):
             pass
 
+    def _serve_font(self, name):
+        if not re.fullmatch(r"[a-z0-9-]+\.woff2", name or ""):
+            return self._send("not found", 404, "text/plain")
+        fpath = os.path.join(ROOT, "static", "fonts", name)
+        if not os.path.isfile(fpath):
+            return self._send("not found", 404, "text/plain")
+        with open(fpath, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "font/woff2")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        self.end_headers()
+        self.wfile.write(data)
+
     def _serve_clip(self, path):
         try:
             _, _, folder, name = path.split("/", 3)
         except ValueError:
             return self._send(page_shell("<div class='empty'><b>No such clip.</b></div>"), code=404)
-        dest = os.path.realpath(os.path.join(WATCHER.clips_dir, unquote(folder), unquote(name)))
-        if not dest.startswith(os.path.realpath(WATCHER.clips_dir) + os.sep) or not os.path.isfile(dest):
+        base = os.path.realpath(WATCHER.dirs_for(store.uid())["clips"])
+        dest = os.path.realpath(os.path.join(base, unquote(folder), unquote(name)))
+        if not dest.startswith(base + os.sep) or not os.path.isfile(dest):
             return self._send(page_shell("<div class='empty'><b>No such clip.</b></div>"), code=404)
         with open(dest, "rb") as f:
             data = f.read()
@@ -1651,22 +3155,105 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         return parse_qs(self.rfile.read(length).decode())
 
-    def _redirect(self, where):
+    def _cookie_token(self):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == SESSION_COOKIE and value:
+                return value
+        return ""
+
+    def _attach_user(self):
+        user = store.user_by_session(self._cookie_token())
+        store.CURRENT_USER.set(user["id"] if user else None)
+        return user
+
+    def _redirect(self, where, cookie=None, clear=False):
         self.send_response(303)
         self.send_header("Location", where)
+        if cookie:
+            self.send_header("Set-Cookie",
+                             f"{SESSION_COOKIE}={cookie}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000")
+        if clear:
+            self.send_header("Set-Cookie",
+                             f"{SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
         self.end_headers()
+
+    def _logout(self):
+        store.delete_session(self._cookie_token())
+        store.CURRENT_USER.set(None)
+        self._redirect("/login", clear=True)
+
+    def _read_raw(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length < 0 or length > uploadutil.MAX_UPLOAD_BYTES + 256 * 1024:
+            raise ValueError("file is larger than 1 GB")
+        return self.rfile.read(length)
+
+    def _post_login(self):
+        form = self._read_post()
+        email = (form.get("email") or [""])[0]
+        password = (form.get("password") or [""])[0]
+        nxt = safe_next((form.get("next") or ["/"])[0])
+        user = store.authenticate(email, password)
+        if not user:
+            return self._send(page_auth("login", "That email or password is wrong.", nxt))
+        self._redirect(nxt, cookie=store.create_session(user["id"]))
+
+    def _post_register(self):
+        form = self._read_post()
+        try:
+            user_id = store.create_user((form.get("name") or [""])[0],
+                                        (form.get("email") or [""])[0],
+                                        (form.get("password") or [""])[0])
+        except ValueError as exc:
+            return self._send(page_auth("register", str(exc)))
+        self._redirect("/", cookie=store.create_session(user_id))
+
+    def _post_upload(self):
+        try:
+            filename, data = uploadutil.parse_file_upload(self._read_raw(), self.headers.get("Content-Type"))
+            safe = _safe_filename(filename)
+            if not transcribe.is_audio(safe):
+                raise ValueError("that file type is not a recording Huddle can transcribe")
+            dest = Watcher.unique(WATCHER.user_inbox(store.uid()), safe)
+            with open(dest, "wb") as f:
+                f.write(data)
+        except ValueError as exc:
+            return self._send(page_shell(f"<div class='notice'>{esc(exc)}</div>"), code=400)
+        log.info("upload stored for user %s (%s bytes)", store.uid(), len(data))
+        return self._redirect("/?uploaded=1")
 
     def do_POST(self):
         path = urlparse(self.path).path
         parts = path.strip("/").split("/")
+        user = self._attach_user()
         try:
+            if path == "/login":
+                return self._post_login()
+            if path == "/register":
+                return self._post_register()
+            if path == "/logout":
+                return self._logout()
+            if not user:
+                return self._redirect("/login")
+            if path == "/upload":
+                return self._post_upload()
             if path == "/digest":
+                if store.uid() != store.owner_id():
+                    return self._redirect("/tasks")
                 written = WATCHER.write_digest(force=True)
                 log.info("digest written: %s", written)
                 return self._redirect("/tasks")
             if path == "/person" and len(parts) >= 2 and parts[1] == "rename":
                 form = self._read_post()
-                store.rename_person((form.get("old") or [""])[0], (form.get("new") or [""])[0])
+                old = (form.get("old") or [""])[0]
+                new = (form.get("new") or [""])[0]
+                if store.rename_person(old, new):
+                    for row in store.all_rows(
+                            "select distinct meeting_id from action_items"
+                            " where lower(owner)=lower(?) and meeting_id in"
+                            " (select id from meetings where user_id=?)", (new, store.uid())):
+                        retrieval.refresh(row["meeting_id"])
                 return self._redirect("/tasks")
             if path.startswith("/settings/") and len(parts) >= 2:
                 form = self._read_post()
@@ -1687,19 +3274,49 @@ class Handler(BaseHTTPRequestHandler):
                 elif parts[1] == "polish":
                     store.set_setting("auto_polish", "1" if (form.get("on") or [""])[0] == "1" else "")
                 elif parts[1] == "queue":
-                    paused = "1" if (form.get("paused") or [""])[0] == "1" else ""
-                    store.set_setting("queue_paused", paused)
+                    if store.uid() == store.owner_id():
+                        paused = "1" if (form.get("paused") or [""])[0] == "1" else ""
+                        store.set_setting("queue_paused", paused)
                 elif parts[1] == "voices" and len(parts) >= 3 and parts[2] == "delete":
                     store.delete_voice_profile((form.get("name") or [""])[0])
                 return self._redirect("/settings")
             if len(parts) == 3 and parts[0] == "action" and parts[2] == "toggle" and parts[1].isdigit():
+                row = store.one(
+                    "select a.meeting_id from action_items a join meetings m on m.id=a.meeting_id"
+                    " where a.id=? and m.user_id=?", (int(parts[1]), store.uid()))
+                if not row:
+                    return self._send("no", code=404, ctype="text/plain")
                 store.run("update action_items set done = 1 - done where id=?", (int(parts[1]),))
-                row = store.one("select meeting_id from action_items where id=?", (int(parts[1]),))
+                WATCHER.rewrite_markdown(row["meeting_id"])
+                return self._send("ok", ctype="text/plain")
+            if len(parts) == 3 and parts[0] == "action" and parts[2] == "due" and parts[1].isdigit():
+                form = self._read_post()
+                due = (form.get("due") or [""])[0].strip()
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", due):
+                    due = ""
+                store.set_action_due(int(parts[1]), due, store.uid())
+                row = store.one(
+                    "select a.meeting_id from action_items a join meetings m on m.id=a.meeting_id"
+                    " where a.id=? and m.user_id=?", (int(parts[1]), store.uid()))
                 if row:
                     WATCHER.rewrite_markdown(row["meeting_id"])
                 return self._send("ok", ctype="text/plain")
+            if len(parts) == 3 and parts[0] == "action" and parts[2] == "dismiss" and parts[1].isdigit():
+                store.dismiss_action(int(parts[1]), store.uid())
+                return self._send("ok", ctype="text/plain")
+            if len(parts) == 5 and parts[0] == "meeting" and parts[2] == "series" \
+                    and parts[4] == "remove" and parts[1].isdigit():
+                mid = int(parts[1])
+                if store.one("select id from meetings where id=? and user_id=?", (mid, store.uid())):
+                    try:
+                        store.remove_meeting_from_series(mid, int(parts[3]), store.uid())
+                    except ValueError:
+                        pass
+                return self._redirect(f"/meeting/{mid}")
             if len(parts) == 3 and parts[0] == "meeting":
                 mid = int(parts[1])
+                if not store.one("select id from meetings where id=? and user_id=?", (mid, store.uid())):
+                    return self._redirect("/")
                 if parts[2] == "rerun":
                     threading.Thread(target=WATCHER.reprocess, args=(mid,),
                                      name="huddle-rerun", daemon=True).start()
@@ -1707,13 +3324,13 @@ class Handler(BaseHTTPRequestHandler):
                 if parts[2] == "polish":
                     def _polish(mid=mid):
                         try:
-                            polish.polish(mid, WATCHER.llm_model)
-                            polish.suggest_speakers(mid, WATCHER.llm_model)
+                            polish.polish(mid)
+                            polish.suggest_speakers(mid)
                             WATCHER.rewrite_markdown(mid)
                             store.log_event(mid, "Manual polish finished")
                         except Exception as exc:  # noqa: BLE001
                             store.log_event(mid, f"Manual polish failed: {exc}")
-                    threading.Thread(target=_polish, daemon=True).start()
+                    _spawn("huddle-polish", _polish)
                     return self._redirect(f"/meeting/{mid}")
                 if parts[2] == "unpolish":
                     polish.restore_raw(mid)
@@ -1741,8 +3358,31 @@ class Handler(BaseHTTPRequestHandler):
                         WATCHER.rewrite_markdown(mid)
                     return self._redirect(f"/meeting/{mid}")
                 if parts[2] == "rebrief":
+                    form = self._read_post()
+                    replace = (form.get("replace") or [""])[0] == "1"
                     threading.Thread(target=WATCHER.rewrite_brief, args=(mid,),
+                                     kwargs={"replace": replace},
                                      name="huddle-rebrief", daemon=True).start()
+                    return self._redirect(f"/meeting/{mid}")
+                if parts[2] == "style":
+                    form = self._read_post()
+                    style = (form.get("style") or [""])[0].strip()
+                    if style not in summarize.STYLES:
+                        style = ""
+                    store.run("update meetings set summary_style=? where id=? and user_id=?",
+                              (style, mid, store.uid()))
+                    if (form.get("run") or [""])[0] == "1":
+                        threading.Thread(target=WATCHER.resummarize, args=(mid,),
+                                         name="huddle-resummarize", daemon=True).start()
+                    return self._redirect(f"/meeting/{mid}")
+                if parts[2] == "held":
+                    form = self._read_post()
+                    held = (form.get("held_on") or [""])[0].strip()
+                    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", held):
+                        held = ""
+                    store.run("update meetings set held_on=? where id=? and user_id=?",
+                              (held, mid, store.uid()))
+                    retrieval.refresh(mid)
                     return self._redirect(f"/meeting/{mid}")
                 if parts[2] == "resummarize":
                     threading.Thread(target=WATCHER.resummarize, args=(mid,),
@@ -1758,6 +3398,11 @@ class Handler(BaseHTTPRequestHandler):
                         # Owners extracted before the rename keep the old label.
                         store.run("update action_items set owner=? where meeting_id=? and lower(owner)=lower(?)",
                                   (name, mid, speaker))
+                        row = store.one("select speaker_suggestions from meetings where id=?", (mid,))
+                        sugs = json.loads((row or {}).get("speaker_suggestions") or "[]")
+                        sugs = [s for s in sugs if s.get("speaker") != speaker]
+                        store.run("update meetings set speaker_suggestions=? where id=?",
+                                  (json.dumps(sugs, ensure_ascii=False), mid))
                         store.log_event(mid, f"Named {speaker} as {name}")
 
                         def _enroll(mid=mid, speaker=speaker, name=name):
@@ -1769,15 +3414,16 @@ class Handler(BaseHTTPRequestHandler):
                                     store.log_event(mid, f"Voice profile saved for {name}")
                             except Exception as exc:  # noqa: BLE001
                                 log.warning("voice enrollment failed: %s", exc)
-                        threading.Thread(target=_enroll, name="huddle-voice", daemon=True).start()
+                        _spawn("huddle-voice", _enroll)
                         WATCHER.rewrite_markdown(mid)
+                        retrieval.refresh(mid)
                     return self._redirect(f"/meeting/{mid}")
                 if parts[2] == "title":
                     form = self._read_post()
                     title = (form.get("title") or [""])[0].strip()
                     if title:
-                        store.run("update meetings set title=? where id=?", (title, mid))
-                        m = store.one("select * from meetings where id=?", (mid,))
+                        store.run("update meetings set title=? where id=? and user_id=?", (title, mid, store.uid()))
+                        m = store.one("select * from meetings where id=? and user_id=?", (mid, store.uid()))
                         if m:
                             store.fts_update(mid, m["title"], m["summary"], m["transcript_text"])
                             WATCHER.rewrite_markdown(mid)
@@ -1792,8 +3438,13 @@ class Handler(BaseHTTPRequestHandler):
                         except Exception as exc:  # noqa: BLE001
                             log.exception("clip failed: %s", exc)
                     return self._redirect(f"/meeting/{mid}")
+                if len(parts) == 3 and parts[2] == "series":
+                    form = self._read_post()
+                    store.add_meeting_to_series(mid, (form.get("name") or [""])[0], store.uid())
+                    return self._redirect(f"/meeting/{mid}")
                 if parts[2] == "delete":
-                    store.run("delete from meetings where id=?", (mid,))
+                    store.run("delete from meetings where id=? and user_id=?", (mid, store.uid()))
+                    retrieval.drop_meeting(mid)
                     return self._redirect("/")
                 if parts[2] == "retry":
                     WATCHER.retry(mid)
@@ -1808,8 +3459,15 @@ def main():
     port = int(env("HUDDLE_PORT", "8010"))
     store.init()
     store.fts_rebuild()
+    retrieval.start_background_index()
     WATCHER.ensure_folders()
     WATCHER.start()
+    digest_path = os.path.join(WATCHER.out_dir, f"digest-{time.strftime('%Y-%m-%d')}.md")
+    try:
+        if os.path.isfile(digest_path) and os.path.getsize(digest_path) > 8000:
+            WATCHER.write_digest(force=True)
+    except OSError:
+        pass
     # Any meetings stuck "working" from a previous run are marked so the UI is honest.
     store.run("update meetings set status='error', error='Interrupted by a restart' where status in ('queued','working')")
     server = ThreadingHTTPServer((env("HUDDLE_BIND", "0.0.0.0"), port), Handler)

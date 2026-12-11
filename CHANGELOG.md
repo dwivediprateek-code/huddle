@@ -1,5 +1,32 @@
 # Changelog
 
+## 2026-12-11 — Identity pass: speaker ribbon, highlighter, reading type
+
+- **Fixes:** meeting tabs are styled text tabs; Today's broken waveform is replaced; the top bar is gone (search and theme live in the rail, sign out in Settings); no uppercase labels anywhere; empty panels are hidden.
+- **Speaker ribbon:** who spoke when, coloured per person. It appears on Today (latest meeting and every row), on person pages, and in the meeting player, whose bars are now coloured by speaker.
+- **Look:** cool sage background, a yellow highlighter for things that need you (red only for errors), new speaker colours. Hanken Grotesk for the interface and Source Serif 4 for briefs, served from `static/fonts` so nothing loads from the internet.
+- **Today:** one attention list instead of three bordered cards. The name-a-voice prompt quotes the line where someone says the name, instead of showing the model's reasoning.
+- **Meeting:** the Brief tab is the headline, key points and decisions, with the full brief one click away. Detailed notes moved to Details. The date reads as a date.
+- **Tasks:** grouped by meeting inside each due bucket; no repeated meeting link on every row.
+- **People:** a list sorted by last met; "voice known" chips removed.
+- **Ask:** near-duplicate recent questions are merged; the source line says how many meetings and moments the answer used.
+- **Second person:** new summaries, rewritten briefs and Ask answers address the account owner as "you". Action-item owners keep exact names, so "Mine" still works.
+
+## 1.2 — Today, tabs and people
+
+### Added
+
+- **Today** replaces the Home dashboard: up to three “needs you” cards (overdue, name a voice, waiting on someone), the latest meeting featured with its decisions, and a compact list grouped by week. Stat tiles and the big upload card are gone.
+- **Meeting tabs** — Brief, Actions and Details. The header has Copy brief, one Regenerate menu and a ⋯ menu; admin (date, template, series, speaker profiles, processing history) lives in Details.
+- **Voice banner** in the transcript: “Who is Speaker 3?” with Hear 5s, Yes and Someone else. Naming a voice now clears its stale suggestion.
+- **Tasks** split into Mine / Waiting on others / Done / Overdue, grouped by due date, with inline due-date editing and “Not a task” to dismiss noise.
+- **Ask** now numbers citations inline and lists sources with playable moments. Recent questions and scopes (all, interviews, last 30 days, with a person) sit alongside the answer.
+- **People** pages: what each person owes you, what you owe them, their last conversation, open questions, topics and a copyable prep card.
+- **Series**: link related meetings from Details and see a series page with its decisions and open questions.
+- **Follow-up email**: a cached, copy-only draft generated from the meeting’s decisions and action items.
+- **Upload** moved to “+ Add recording” in the dark rail, with drop-a-file-anywhere on every page.
+- Coral accent for items that need attention; the rail is now deep green and the mobile nav is a bottom tab bar.
+
 ## 1.1 — testing, repair, redesign
 
 ### Fixed
@@ -17,6 +44,18 @@
 ### Fixed (follow-up)
 
 - **Key insights formatting** — the list was showing the browser's default bullets on top of the custom icon, and a model response shaped as a string was rendered one character per line. The list now shares the decisions/questions layout, and string payloads are wrapped into a single item (existing damaged records repaired).
+
+### Added — semantic Ask
+
+- **Ask searches meaning, not just words.** Transcripts are split into overlapping chunks and embedded locally with `bge-small-en-v1.5`; retrieval fuses SQLite BM25 with cosine similarity, adds soft filters for people, dates and “the last interview”, and sends meeting records plus transcript evidence to the answer model. On the 15-question evaluation, meeting hit@3 went from 87% to 100% and hit@1 from 40% to 87%.
+- **Answers in seconds.** OpenCode requests now go directly to the local server's HTTP endpoint instead of spawning `opencode api` for every answer, which removed ~40 seconds of overhead. A typical cited answer takes 4–6 seconds.
+- **Citations** understand multiple timestamps, timestamp ranges and titles containing commas; source chips show only the meetings the answer actually cites.
+- Run `python3 reindex.py` to build or refresh the index, `--status` to inspect it. New and edited meetings re-index automatically; `python3 test_ask_eval.py` checks retrieval quality.
+
+### Added — single model provider
+
+- **Ollama and `gemma4:12b` are gone.** Every LLM call — summaries, merges, briefs, polish, speaker suggestions, Ask — goes to `opencode-go/deepseek-v4.1-flash` through the local OpenCode server's HTTP endpoint. The unused `model` plumbing, the Ollama fallback path, `HUDDLE_LLM`, `HUDDLE_LLM_PROVIDER` and `HUDDLE_LLM_FALLBACK` are removed. The home banner, Settings card, event log and `bugcheck` now name the real model and warn when the OpenCode service is unreachable.
+- Huddle now hard-depends on the OpenCode service being up; there is no local fallback.
 
 ### Redesigned
 

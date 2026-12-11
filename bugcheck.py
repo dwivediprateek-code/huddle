@@ -24,6 +24,8 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -32,6 +34,8 @@ LOG_DIR = os.path.join(ROOT, "logs")
 STATE = os.path.join(LOG_DIR, "bugcheck-state.json")
 LOCK = os.path.join(LOG_DIR, "bugcheck.lock")
 VENVPY = os.path.join(ROOT, ".venv", "bin", "python3")
+sys.path.insert(0, ROOT)
+import summarize  # noqa: E402
 BASE = "http://127.0.0.1:8010"
 INBOX = os.path.expanduser("~/pCloudDrive/Huddle/Inbox")
 OUT = os.path.expanduser("~/pCloudDrive/Huddle")
@@ -84,8 +88,38 @@ def save_state(st):
         json.dump(st, f, indent=1)
 
 
+_COOKIE = ""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _login():
+    global _COOKIE
+    data = urllib.parse.urlencode(
+        {"email": "dwivedi.prateek@gmail.com", "password": "default"}).encode()
+    req = urllib.request.Request(BASE + "/login", data=data,
+                                 headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=20) as r:
+            setc = r.headers.get("Set-Cookie") or ""
+    except urllib.error.HTTPError as e:
+        setc = e.headers.get("Set-Cookie") or ""
+    if "huddle=" not in setc:
+        raise RuntimeError("could not sign in to Huddle")
+    _COOKIE = setc.split(";", 1)[0]
+
+
 def http(path, method="GET", timeout=20):
-    req = urllib.request.Request(BASE + path, data=b"" if method == "POST" else None, method=method)
+    headers = {}
+    if path != "/healthz":
+        if not _COOKIE:
+            _login()
+        headers["Cookie"] = _COOKIE
+    req = urllib.request.Request(BASE + path, data=b"" if method == "POST" else None,
+                                 method=method, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.status, r.read().decode("utf-8", "replace")
 
@@ -270,11 +304,11 @@ def main():
     if os.path.isdir(INBOX):
         waiting = [n for n in os.listdir(INBOX) if not n.startswith(".")]
         report.append(f"- inbox: {len(waiting)} file(s) waiting")
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=5) as r:
-            report.append(f"- ollama: {'ok' if r.status == 200 else 'failing'}")
-    except Exception:
-        report.append("- ollama: **not answering**")
+    if summarize.llm_ready():
+        report.append(f"- llm: {summarize.active_model()} ok")
+    else:
+        report.append("- llm: **OpenCode service not reachable**")
+        actions.append("OpenCode is down: summaries and Ask will fail until it is running")
 
     # ---------- summary ----------
     section(report, "Actions taken")
