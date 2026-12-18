@@ -1,6 +1,6 @@
 # Huddle — Spec
 
-Huddle is a local meeting transcriber. Drop a meeting recording into the Huddle folder in pCloud, and Huddle transcribes it, writes a summary, and lists the action items. It runs on this computer. Nothing leaves the machine except model downloads. Times are India time (Asia/Kolkata).
+Huddle is a self-hosted meeting transcriber and knowledge workspace. Drop a meeting recording into the Huddle folder in pCloud (or upload it from any page), and Huddle transcribes it, labels speakers with local voice recognition, writes an analyst-grade brief, extracts decisions and action items, and indexes it for semantic Q&A. Audio, transcription, speaker diarization, voice fingerprints, storage, and search embeddings stay on this computer; transcript text and retrieved excerpts are sent to the configured OpenCode Go model for summarization, polish, follow-up drafts, and Ask Huddle. Times are India time (`Asia/Kolkata`).
 
 The app watches `~/pCloudDrive/Huddle/Inbox`. When a new audio or video file lands there and has finished syncing, Huddle processes it and writes results back into `~/pCloudDrive/Huddle/Meetings/<meeting name>/`. A browser app at `http://localhost:8010` shows every meeting, the transcript with speaker labels, the summary, the action items, and a search across all meetings.
 
@@ -39,24 +39,23 @@ Owners on action items are matched against a people list, so "hr" and "HR" are o
 
 | Part | What it is |
 | --- | --- |
-| Title and facts | Meeting name, date and time, duration, number of speakers, source file, language |
-| Summary | The one-paragraph summary |
-| Decisions | Bulleted list of decisions made |
-| Action items | Checkbox list: task, owner, due date. A checkbox state is remembered. |
-| Open questions | Bulleted list |
-| Transcript | Every line with a timestamp and speaker label, newest pages scrollable, search within the page |
-| Actions | Re-run transcription, re-run summary, fix the title, delete the meeting |
+| Header & actions | Editable title, date, duration, template, Copy brief, Regenerate menu (Rewrite brief, Regenerate summary, Transcribe again), and `⋯` menu (Draft follow-up email, Delete) |
+| Brief tab | Headline callout, 4–6 key insights, decisions, and collapsible 500–700 word narrative brief |
+| Actions tab | Interactive checkbox list (task, owner, due date, dismiss) plus open questions and follow-up draft link |
+| Details tab | 15–30 detailed notes, speaker style & tone profiles, notable quotes, topic tags, series links, soundbite clips, date/template controls, and processing history ("What happened") |
+| Audio & Transcript pane | Speaker-colored waveform player with seek/skip/speed, "Who is Speaker N?" voice-naming banner with evidence quote, in-page search, reversible AI Polish toggle, click-to-jump timestamped lines, and `✂` soundbite clipping |
 
 ## Screens
 
 | Page | Address | What it is for |
 | --- | --- | --- |
-| Meetings | `/` | Every meeting, newest first, with status chips for the ones still processing. Inbox status, pending count, and topic counts for the week. |
-| Meeting | `/meeting/<id>` | Two panes: summary, decisions, action items, talk-time bars, clips, and events on the left; the recording player with a click-to-jump transcript on the right. Click a speaker to name them, click ✎ to rename the meeting, click ✂ on two transcript lines to cut a soundbite. |
-| Tasks | `/tasks` | Every open action item across all meetings, grouped by owner with overdue first. Click a name to rename the person everywhere. |
-| Ask | `/ask` | Ask a question about all meetings; the answer cites the transcript excerpts it used. |
-| Search | `/search?q=&kind=` | Search everything, transcripts, decisions, questions, or action items. |
-| Settings | `/settings` | Watch folder paths and what exists, model names, HF token state, meeting templates, topic trackers, custom vocabulary, disk health, recent activity, failed jobs with retry. |
+| Today | `/` | Up to three prioritized attention items (overdue task, unnamed voice, someone who owes you), the latest meeting featured with its speaker ribbon and decisions, and older meetings grouped by week. |
+| Meeting | `/meeting/<id>` | Two panes: Brief / Actions / Details tabs on the left; speaker-colored waveform player, voice-naming banner, and clickable transcript on the right. |
+| Tasks | `/tasks` | Open action items across all meetings split into **Mine / Waiting on others / Done / Overdue**, grouped by due date and meeting, with inline due dates, dismissal, and weekly digest trigger. |
+| People & Series | `/people`, `/person/<name>`, `/series`, `/series/<id>` | Per-person commitments (what they owe you / what you owe them), recent meetings, prep view, and linked meeting series with combined decisions. |
+| Ask | `/ask` | Hybrid semantic + BM25 Q&A across all meetings with scopes (All, Interviews, Last 30 days, With person), inline numbered citations, and playable source moments. |
+| Search | `/search?q=&kind=` | Full-text search across everything, transcripts, decisions, questions, or action items. |
+| Settings | `/settings` | Account & password management, watch folder paths, active model & index health, voice profiles, meeting templates, topic trackers, custom vocabulary, polish & queue toggles, recent activity, and failed-job retries. |
 
 ## Storage
 
@@ -75,11 +74,11 @@ A `.env` file in this folder. Optional keys with defaults:
 
 - `HUDDLE_WATCH_DIR` — default `~/pCloudDrive/Huddle/Inbox`.
 - `HUDDLE_OUT_DIR` — default `~/pCloudDrive/Huddle`.
-- `HUDDLE_PORT` — default `8010`, listens on `127.0.0.1` only.
+- `HUDDLE_BIND` / `HUDDLE_PORT` — defaults `127.0.0.1` / `8010`. Set `HUDDLE_BIND=0.0.0.0` for LAN/phone access.
+- `HUDDLE_OWNER_EMAIL`, `HUDDLE_OWNER_NAME`, `HUDDLE_OWNER_PASSWORD` — owner account bootstrapped on first run; empty password writes a random starter password to `owner-password.txt` (`0600`). Session authentication is always enabled; starter passwords are refused from non-local IPs, and sign-up is local-only unless `HUDDLE_OPEN_SIGNUP=1`.
 - `HUDDLE_WHISPER_MODEL` — default `small`. `base` for speed, `large-v3` for accuracy.
-- `HUDDLE_OPENCODE_PROVIDER` / `HUDDLE_OPENCODE_MODEL` — the OpenCode Go subscription model that does all summarizing, polish and Ask (`opencode-go` / `deepseek-v4.1-flash` by default). Transcript chunks leave the machine for those steps; there is no offline fallback, and the home page warns when the service is unreachable.
-- `HF_TOKEN` — free HuggingFace token; enables speaker labels. Missing token means plain transcript, not an error.
-- `HUDDLE_AUTH` — off by default, same posture as Personal Poster.
+- `HUDDLE_OPENCODE_PROVIDER` / `HUDDLE_OPENCODE_MODEL` — the OpenCode Go subscription model that does all summarizing, polish, follow-ups, and Ask (`opencode-go` / `deepseek-v4.1-flash` by default). Transcript chunks leave the machine for those steps; there is no offline fallback, and the home page warns when the service is unreachable.
+- `HF_TOKEN` — free HuggingFace token; enables speaker labels and local voice recognition. Missing token means plain transcript, not an error.
 
 ## Run
 

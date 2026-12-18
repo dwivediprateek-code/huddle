@@ -275,9 +275,19 @@ class Watcher:
         token = store.CURRENT_USER.set(user_id)
         try:
             log.info("processing %s for user %s", name, user_id)
-            meeting_id = store.create_meeting(folder=self.folder_for(name), source_name=name,
-                                              status="working", detail="Converting audio", user_id=user_id)
-            store.log_event(meeting_id, f"Picked up {name}")
+            # A retry copies the original back to the Inbox and marks its old
+            # row queued. Reuse that row instead of creating a duplicate.
+            existing = store.one(
+                "select id from meetings where user_id=? and source_name=? and status='queued'"
+                " order by id desc limit 1", (user_id, name))
+            if existing:
+                meeting_id = existing["id"]
+                store.set_status(meeting_id, "working", "Converting audio")
+                store.log_event(meeting_id, f"Picked up {name} again")
+            else:
+                meeting_id = store.create_meeting(folder=self.folder_for(name), source_name=name,
+                                                  status="working", detail="Converting audio", user_id=user_id)
+                store.log_event(meeting_id, f"Picked up {name}")
             try:
                 self._run(meeting_id, path, name)
             except Exception as exc:  # noqa: BLE001

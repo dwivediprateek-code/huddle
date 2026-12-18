@@ -62,6 +62,52 @@ def esc(t):
     return html.escape(str(t or ""))
 
 
+SERVER_ERROR = ("<div class='notice'>Something went wrong on the server. The details are in the "
+                "service log (journalctl --user -u huddle).</div>")
+
+
+MAX_FORM_BYTES = 1024 * 1024
+
+
+class BodyTooLarge(Exception):
+    pass
+
+
+AUDIO_TYPES = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".opus": "audio/ogg",
+               ".ogg": "audio/ogg", ".wav": "audio/wav", ".webm": "audio/webm", ".flac": "audio/flac"}
+
+
+def parse_range(header, size):
+    """One HTTP byte range: (start, end) inclusive, None for the whole file
+    (no header or one we do not understand), or "unsatisfiable" (416)."""
+    m = re.fullmatch(r"\s*bytes=(\d*)-(\d*)\s*", header or "")
+    if not m or not (m.group(1) or m.group(2)):
+        return None
+    if not m.group(1):  # suffix range: the last N bytes
+        n = int(m.group(2))
+        if n == 0 or size == 0:
+            return "unsatisfiable"
+        return max(0, size - n), size - 1
+    start = int(m.group(1))
+    end = int(m.group(2)) if m.group(2) else size - 1
+    if start >= size or start > end:
+        return "unsatisfiable"
+    return start, min(end, size - 1)
+
+
+class NotFound(Exception):
+    """Raised by a page that has nothing to show; the handler answers 404."""
+    def __init__(self, page):
+        super().__init__("not found")
+        self.page = page
+
+
+def parse_id(text):
+    """A positive row id from a URL segment, or None."""
+    text = str(text or "")
+    return int(text) if re.fullmatch(r"[1-9]\d{0,17}", text) else None
+
+
 # ---- shared fragments -------------------------------------------------------
 
 SP_COLORS = 8
@@ -148,8 +194,8 @@ def status_chip(m):
 
 def empty_state(glyph, title, text, action=""):
     a = f"<a class='btn go' href='{action[0]}'>{action[1]}</a>" if action else ""
-    return (f"<div class='empty'><div class='eg'>{glyph}</div><b>{title}</b>"
-            f"<p class='muted'>{text}</p>{a}</div>")
+    return (f"<div class='empty'><div class='eg'>{glyph}</div><b>{esc(title)}</b>"
+            f"<p class='muted'>{esc(text)}</p>{a}</div>")
 
 
 def speakers_of(meeting_id, limit=3):
@@ -239,10 +285,19 @@ def my_names(user_id=None):
 
 
 def is_mine(owner, user_id=None):
-    owner = (owner or "").strip().lower()
+    owner = re.sub(r"\s+", " ", (owner or "").strip().lower())
     if not owner:
         return False
-    return any(owner == n or owner.startswith(n + " ") for n in my_names(user_id))
+    names = my_names(user_id)
+    if owner in names:
+        return True
+    for name in names:
+        if name and owner.startswith(name + " "):
+            rest = owner[len(name) + 1:].strip(" .")
+            # "Prateek D." is you; "Prateek Rao" is a different person.
+            if len(rest) <= 1:
+                return True
+    return False
 
 
 def person_url(name):
@@ -360,11 +415,23 @@ def talk_shares(mid):
     for spk, a, b in speaker_segments(mid):
         totals[spk] = totals.get(spk, 0.0) + max(0.0, b - a)
     whole = sum(totals.values()) or 1.0
-    return sorted(((k, round(100 * v / whole)) for k, v in totals.items()), key=lambda kv: -kv[1])
+    shares = sorted(((k, round(100 * v / whole)) for k, v in totals.items()),
+                    key=lambda kv: -kv[1])
+    if shares:
+        # Rounding each share independently can add up to 99 or 101.
+        diff = 100 - sum(v for _, v in shares)
+        if diff:
+            key, value = shares[0]
+            shares[0] = (key, max(0, value + diff))
+    return shares
 
 
 def speaker_label(name):
-    return "You" if is_mine(name) else name
+    if is_mine(name):
+        return "You"
+    if re.match(r"^speaker\s*\d+$", name or "", re.I):
+        return "Unnamed"
+    return name
 
 
 def speaker_ribbon(mid, cls=""):
@@ -386,9 +453,24 @@ def speaker_ribbon(mid, cls=""):
 
 
 def ribbon_legend(mid, limit=4):
-    shares = [kv for kv in talk_shares(mid) if kv[1] > 0][:limit]
-    return "".join(f"<span class='rl'><i class='{sp_class(k)}'></i>{esc(speaker_label(k))} {v}%</span>"
-                   for k, v in shares)
+    named, unnamed, unnamed_n = [], 0, 0
+    for spk, share in talk_shares(mid):
+        if share <= 0:
+            continue
+        if re.match(r"^speaker\s*\d+$", spk or "", re.I):
+            unnamed += share
+            unnamed_n += 1
+        else:
+            named.append((spk, share))
+    parts = [f"<span class='rl'><i class='{sp_class(k)}'></i>{esc(speaker_label(k))} {v}%</span>"
+             for k, v in named[:limit]]
+    if unnamed:
+        if named:
+            parts.append(f"<span class='rl'><i class='quiet'></i>Unnamed {unnamed}%</span>")
+        else:
+            parts.append(f"<span class='rl'><i class='quiet'></i>{unnamed_n} unnamed voice"
+                         f"{'s' if unnamed_n != 1 else ''}</span>")
+    return "".join(parts)
 
 
 def long_date(value):
@@ -417,17 +499,21 @@ def heard_quote(mid, speaker, name):
     first = (name or "").split()[0] if name else ""
     if not first:
         return None
-    row = store.one(
-        "select text, start from transcript_lines where meeting_id=? and speaker!=? and"
-        " lower(text) like ? order by position limit 1", (mid, speaker, f"%{first.lower()}%"))
-    if not row:
-        return None
-    text = row["text"].strip()
-    i = text.lower().find(first.lower())
-    if len(text) > 90:
-        lo = max(0, i - 40)
-        text = ("…" if lo else "") + text[lo:lo + 90].strip() + "…"
-    return text, float(row["start"] or 0)
+    pattern = re.compile(r"\b" + re.escape(first) + r"\b", re.I)
+    for row in store.all_rows(
+            "select text, start from transcript_lines where meeting_id=? and speaker!=?"
+            " and lower(text) like ? order by position limit 40",
+            (mid, speaker, f"%{first.lower()}%")):
+        text = row["text"].strip()
+        mo = pattern.search(text)
+        if not mo:
+            continue
+        i = mo.start()
+        if len(text) > 90:
+            lo = max(0, i - 40)
+            text = ("…" if lo else "") + text[lo:lo + 90].strip() + "…"
+        return text, float(row["start"] or 0)
+    return None
 
 
 def people_list(user_id=None):
@@ -484,6 +570,11 @@ def person_data(name, user_id=None):
         f" where a.meeting_id in ({marks}) and a.done=0 and a.dismissed=0"
         f" and a.owner!='' order by a.due='', a.due, a.id", tuple(ids)) if ids else []
     mine = [a for a in mine if is_mine(a["owner"], user_id)]
+    today = time.strftime("%Y-%m-%d")
+    for a in owed:
+        a["overdue"] = bool(a["due"] and a["due"] < today and not a["done"])
+    for a in mine:
+        a["overdue"] = bool(a["due"] and a["due"] < today and not a["done"])
     questions = []
     insights = []
     if meetings:
@@ -638,9 +729,10 @@ def page_home(uploaded=False):
         start = store.one(
             "select start from transcript_lines where meeting_id=? and speaker=?"
             " order by position limit 1", (m["id"], sug.get("speaker"))) or {"start": 0}
-        hear = (f'<button class="btn mini" data-hear-mid="{m["id"]}" data-hear-t="{float(start["start"] or 0):.2f}">▶ Hear them</button>'
-                if WATCHER.recording_path(m["id"]) else "")
         quote = heard_quote(m["id"], sug.get("speaker"), sug.get("name"))
+        hear_at = quote[1] if quote else float(start["start"] or 0)
+        hear = (f'<button class="btn mini" data-hear-mid="{m["id"]}" data-hear-t="{hear_at:.2f}">▶ Hear them</button>'
+                if WATCHER.recording_path(m["id"]) else "")
         evidence = (f"Someone says “{esc(quote[0])}”" if quote
                     else "Matched from how people address each other")
         needs.append(f"""<div class="todo-row"><div class="todo-text"><mark>Who is {esc(sug.get('speaker'))}?</mark> Probably {esc(sug.get('name'))}, in “{esc(m['title'] or m['source_name'])}”
@@ -698,7 +790,10 @@ def page_home(uploaded=False):
         n_open = open_count(latest["id"])
         n_mine = len([a for a in acts if a["meeting_id"] == latest["id"] and is_mine(a["owner"])])
         fresh = (latest["created"] or "")[:10] >= (today - datetime.timedelta(days=1)).isoformat()
-        right = "".join(f'<div class="dl"><b>Decided</b>{decorate(d, [])}</div>' for d in decisions[:2])
+        right = ""
+        if decisions:
+            right = ('<div class="dl"><b>Decided</b>'
+                     + "".join(f"<div>{decorate(d, [])}</div>" for d in decisions[:2]) + "</div>")
         if n_open:
             right += (f'<div class="dl"><b>Open</b>{n_open} action item{"s" if n_open != 1 else ""}, '
                       f'{"none" if not n_mine else n_mine} of them yours.</div>')
@@ -1189,7 +1284,7 @@ def page_search(qs):
 def page_meeting(mid):
     m = store.one("select * from meetings where id=? and user_id=?", (mid, _uid()))
     if not m:
-        return page_shell("<div class='empty'><b>That meeting is gone.</b></div>", nav="home", title="Meeting")
+        raise NotFound(page_shell("<div class='empty'><b>That meeting is gone.</b></div>", nav="home", title="Meeting"))
     acts = store.all_rows("select * from action_items where meeting_id=? and dismissed=0 order by position", (mid,))
     lines = store.all_rows("select * from transcript_lines where meeting_id=? order by position", (mid,))
     events = store.all_rows("select * from events where meeting_id=? order by id", (mid,))
@@ -1320,9 +1415,10 @@ def page_meeting(mid):
         first_sug = suggestions[0]
         start = store.one("select start from transcript_lines where meeting_id=? and speaker=?"
                           " order by position limit 1", (mid, first_sug.get("speaker"))) or {"start": 0}
-        hear = (f"<button class='btn mini' data-hear-mid='{mid}' data-hear-t='{float(start['start'] or 0):.2f}'>▶ Hear them</button>"
-                if can_play else "")
         q = heard_quote(mid, first_sug.get("speaker"), first_sug.get("name"))
+        hear_at = q[1] if q else float(start["start"] or 0)
+        hear = (f"<button class='btn mini' data-hear-mid='{mid}' data-hear-t='{hear_at:.2f}'>▶ Hear them</button>"
+                if can_play else "")
         evidence = (f"Probably {esc(first_sug.get('name'))}. Someone says “{esc(q[0])}”." if q
                     else f"Probably {esc(first_sug.get('name'))}.")
         banner = (f"<div class='namebanner'>{avatar(first_sug.get('speaker'), 'lg')}"
@@ -1545,12 +1641,12 @@ def page_people():
 def page_person(name):
     name = urllib.parse.unquote(name or "").strip()
     if not name:
-        return page_shell("<div class='empty'><b>No person named.</b></div>", nav="people", title="Person")
+        raise NotFound(page_shell("<div class='empty'><b>No person named.</b></div>", nav="people", title="Person"))
     data = person_data(name, _uid())
     if not data["meetings"] and not data["owed"] and not data["mine"]:
-        return page_shell(empty_state("☺", f"No record for {name}",
-                                      "Once a transcript names them, their meetings and open loops appear here."),
-                          nav="people", title=name)
+        raise NotFound(page_shell(empty_state("☺", f"No record for {name}",
+                                              "Once a transcript names them, their meetings and open loops appear here."),
+                                  nav="people", title=name))
     last = data["last"] or {}
     prep = prep_text(data)
     stats = (f"<div class='cols3'>"
@@ -1563,7 +1659,7 @@ def page_person(name):
             return f"<p class='sub'>{empty}</p>"
         rows = []
         for a in items[:12]:
-            due = f"<span class='chip {'bad' if a['overdue'] else ''}'>due {esc(a['due'])}</span>" if a["due"] else ""
+            due = f"<span class='chip {'bad' if a.get('overdue') else ''}'>due {short_date(a['due'])}</span>" if a["due"] else ""
             rows.append(f"<div class='personrow'><span class='dotline'></span><div><b>{esc(a['task'])}</b>"
                         f"<div class='sub'>{esc(a['title'] or a['source_name'])}</div></div>{due}</div>")
         return "".join(rows)
@@ -1617,7 +1713,7 @@ def page_series_list():
 def page_series(sid):
     row = store.one("select * from series where id=? and user_id=?", (sid, _uid()))
     if not row:
-        return page_shell("<div class='empty'><b>That series is gone.</b></div>", nav="home", title="Series")
+        raise NotFound(page_shell("<div class='empty'><b>That series is gone.</b></div>", nav="home", title="Series"))
     meetings = store.series_meetings(sid, _uid())
     if not meetings:
         return page_shell(empty_state("≋", row["name"], "No meetings in this series yet."),
@@ -1653,7 +1749,7 @@ def page_series(sid):
 def page_followup(mid, fresh=False):
     m = store.one("select * from meetings where id=? and user_id=?", (mid, _uid()))
     if not m:
-        return page_shell("<div class='empty'><b>That meeting is gone.</b></div>", nav="home", title="Follow-up")
+        raise NotFound(page_shell("<div class='empty'><b>That meeting is gone.</b></div>", nav="home", title="Follow-up"))
     acts = store.all_rows("select task, owner, due from action_items where meeting_id=?"
                           " and dismissed=0 order by position", (mid,))
     try:
@@ -1695,7 +1791,7 @@ Action items: {'; '.join((a['task'] + (f" ({a['owner']})" if a['owner'] else '')
     return page_shell(body, nav="home", title="Follow-up email")
 
 
-def page_settings():
+def page_settings(pw_state=""):
     user_id = _uid()
     owner = user_id == store.owner_id()
     paths = WATCHER.dirs_for(user_id)
@@ -1757,6 +1853,12 @@ def page_settings():
     style_opts = "".join(f"<option value='{k}' {'selected' if k == style else ''}>{esc(summarize.STYLE_LABELS.get(k, k))}</option>"
                          for k in summarize.STYLES)
     paused = store.get_setting("queue_paused") == "1"
+    weak = store.uses_weak_password(user_id)
+    pw_msg = {"saved": "Password changed.", "wrong": "That current password is wrong.",
+              "short": "Use at least 8 characters, and not the starter password."}.get(pw_state, "")
+    weak_note = (f"<div class='notice'>{esc(pw_msg)}</div>" if pw_msg else "") + (
+        "<div class='notice'>This account still uses the starter password. Set a new one below.</div>"
+        if weak else "")
 
     body = f"""
 <div class="pagehead"><h1>Settings</h1></div>
@@ -1764,7 +1866,12 @@ def page_settings():
 <div class="card" id="account"><h3>Your account</h3>
 <div class="row"><span>Signed in as <b>{esc((store.user_by_id(user_id) or {}).get('name') or '')}</b>
 <span class="muted">{esc((store.user_by_id(user_id) or {}).get('email') or '')}</span></span>
-<form method="post" action="/logout" style="margin:0 0 0 auto"><button class="btn">Sign out</button></form></div></div>
+<form method="post" action="/logout" style="margin:0 0 0 auto"><button class="btn">Sign out</button></form></div>
+{weak_note}<details class="more"{' open' if weak else ''}><summary>Change password</summary>
+<form method="post" action="/account/password" class="pwform">
+<input type="password" name="current" placeholder="Current password" autocomplete="current-password" required>
+<input type="password" name="new" placeholder="New password, 8 or more characters" autocomplete="new-password" minlength="8" required>
+<button class="btn primary">Save password</button></form></details></div>
 
 <div class="card"><h3>Meeting template</h3>
 <form method="post" action="/settings/style">
@@ -1779,7 +1886,7 @@ def page_settings():
 <div class="row"><input id="topics" type="text" name="topics" class="wide"
  value="{esc(store.get_setting('topics', ''))}" placeholder="pricing, hiring, demo">
 <button class="btn primary">Save</button></div></form>
-<p class="sub" style="margin:10px 0 0">Comma-separated. Transcripts highlight them; the home page counts them weekly.</p></div>
+<p class="sub" style="margin:10px 0 0">Comma-separated. Transcripts highlight them and search can match them.</p></div>
 
 <div class="card"><h3>Custom vocabulary</h3>
 <form method="post" action="/settings/vocab">
@@ -1919,19 +2026,27 @@ JS_APP = r"""
   });
   document.querySelectorAll('[data-act-done]').forEach(function (btn) {
     btn.addEventListener('click', function () {
-      fetch('/action/' + btn.getAttribute('data-act-done') + '/toggle', { method: 'POST' })
-        .then(function () { location.reload(); });
+      if (btn.disabled) return;
+      btn.disabled = true;
+      fetch('/action/' + btn.getAttribute('data-act-done') + '/done', { method: 'POST' })
+        .then(function () { toast('Marked done'); setTimeout(function () { location.reload(); }, 800); })
+        .catch(function () { btn.disabled = false; });
     });
   });
   document.querySelectorAll('[data-snooze]').forEach(function (btn) {
     btn.addEventListener('click', function () {
+      if (btn.disabled) return;
+      btn.disabled = true;
       var d = new Date(); d.setDate(d.getDate() + 1);
       var iso = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' +
                 String(d.getDate()).padStart(2, '0');
       fetch('/action/' + btn.getAttribute('data-snooze') + '/due', {
         method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: 'due=' + encodeURIComponent(iso)
-      }).then(function () { toast('Snoozed to tomorrow'); location.reload(); });
+      }).then(function () {
+        toast('Snoozed to tomorrow');
+        setTimeout(function () { location.reload(); }, 900);
+      }).catch(function () { btn.disabled = false; });
     });
   });
   document.querySelectorAll('[data-act-due]').forEach(function (inp) {
@@ -2709,6 +2824,7 @@ mark.bad{background:color-mix(in srgb,var(--bad) 16%,transparent)}
 .rlegend{display:flex;gap:14px;flex-wrap:wrap;font-size:13px;color:var(--muted)}
 .rl{display:inline-flex;align-items:center;gap:6px}
 .rl i{width:9px;height:9px;border-radius:3px}
+.rl i.quiet{background:var(--line-strong)}
 .feat{grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);border-radius:var(--r-lg)}
 .feat.solo{grid-template-columns:minmax(0,1fr)}
 .feat .l{padding:24px 26px;gap:4px}
@@ -2913,7 +3029,33 @@ def _safe_filename(name):
     return name or "recording.bin"
 
 
-def page_auth(mode, error="", nxt="/"):
+_LOGIN_FAILS = {}
+_LOGIN_LOCK = threading.Lock()
+LOGIN_MAX_FAILS, LOGIN_WINDOW = 8, 600
+
+
+def login_wait(ip):
+    """Minutes until this address may try again, or 0."""
+    now = time.time()
+    with _LOGIN_LOCK:
+        fails = [t for t in _LOGIN_FAILS.get(ip, []) if now - t < LOGIN_WINDOW]
+        _LOGIN_FAILS[ip] = fails
+        if len(fails) < LOGIN_MAX_FAILS:
+            return 0
+        return max(1, int((LOGIN_WINDOW - (now - fails[0])) // 60) + 1)
+
+
+def login_failed(ip):
+    with _LOGIN_LOCK:
+        _LOGIN_FAILS.setdefault(ip, []).append(time.time())
+
+
+def login_ok(ip):
+    with _LOGIN_LOCK:
+        _LOGIN_FAILS.pop(ip, None)
+
+
+def page_auth(mode, error="", nxt="/", signup=True):
     err = f"<div class='notice'>{esc(error)}</div>" if error else ""
     if mode == "register":
         heading, lead = "Create an account", "Your meetings stay on this machine, separate from everyone else's."
@@ -2939,7 +3081,7 @@ def page_auth(mode, error="", nxt="/"):
 <input id="password" name="password" type="password" autocomplete="current-password" required>
 <button class="btn primary" type="submit">Sign in</button>
 </form>
-<p class="sub">New here? <a href="/register">Create an account</a></p>"""
+{'<p class="sub">New here? <a href="/register">Create an account</a></p>' if signup else ''}"""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{heading} · Huddle</title><style>
@@ -3007,13 +3149,18 @@ class Handler(BaseHTTPRequestHandler):
                 js, ctype = page_appjs()
                 return self._send(js, ctype=ctype)
             if path == "/logout":
-                return self._logout()
+                # Signing out changes state, so it is POST only; a stray link just lands on the button.
+                return self._redirect("/settings#account" if user else "/login")
             if path in ("/login", "/register"):
                 if user:
                     return self._redirect("/")
                 mode = "register" if path == "/register" else "login"
+                if mode == "register" and not self._signup_open():
+                    return self._send(page_auth(
+                        "login", "New accounts can only be created on the Huddle computer.",
+                        signup=False), code=403)
                 nxt = safe_next((qs.get("next") or ["/"])[0]) if mode == "login" else "/"
-                return self._send(page_auth(mode, "", nxt))
+                return self._send(page_auth(mode, "", nxt, signup=self._signup_open()))
             if not user:
                 return self._redirect("/login?next=" + urllib.parse.quote(safe_next(self.path)))
             if path in ("/", ""):
@@ -3027,38 +3174,44 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/series":
                 return self._send(page_series_list())
             if path.startswith("/series/"):
-                try:
-                    return self._send(page_series(int(path.split("/")[2])))
-                except (ValueError, IndexError):
-                    return self._send(page_shell("<div class='empty'><b>Not found.</b></div>"), code=404)
+                sid = parse_id(path.split("/")[2])
+                if sid is None:
+                    return self._not_found()
+                return self._send(page_series(sid))
             if path == "/ask":
                 return self._send(page_ask(qs))
             if path == "/search":
                 return self._send(page_search(qs))
             if path == "/settings":
-                return self._send(page_settings())
+                return self._send(page_settings((qs.get("pw") or [""])[0]))
             if path == "/palette":
                 return self._send(json.dumps(self.palette(qs.get("q", [""])[0])), ctype="application/json")
             if path.startswith("/recording/"):
-                return self._serve_recording(int(path.split("/")[2]))
+                rid = parse_id(path.split("/")[2])
+                if rid is None:
+                    return self._not_found()
+                return self._serve_recording(rid)
             if path.startswith("/clip/"):
                 return self._serve_clip(path)
             if path.startswith("/meeting/") and path.endswith("/followup"):
-                try:
-                    mid = int(path.split("/")[2])
-                except (ValueError, IndexError):
-                    return self._send(page_shell("<div class='empty'><b>Not found.</b></div>"), code=404)
+                mid = parse_id(path.split("/")[2])
+                if mid is None:
+                    return self._not_found()
                 return self._send(page_followup(mid, fresh=(qs.get("fresh") or [""])[0] == "1"))
             if path.startswith("/meeting/"):
-                try:
-                    mid = int(path.split("/")[2])
-                except (ValueError, IndexError):
-                    return self._send(page_shell("<div class='empty'><b>Not found.</b></div>"), code=404)
+                mid = parse_id(path.split("/")[2])
+                if mid is None or path.count("/") > 2:
+                    return self._not_found()
                 return self._send(page_meeting(mid))
-            return self._send(page_shell("<div class='empty'><b>Not found.</b></div>"), code=404)
-        except Exception as exc:  # noqa: BLE001
+            return self._not_found()
+        except NotFound as nf:
+            return self._send(nf.page, code=404)
+        except Exception:  # noqa: BLE001
             log.exception("request failed: %s", path)
-            return self._send(page_shell(f"<div class='notice'>Something broke: {esc(exc)}</div>"), code=500)
+            return self._send(page_shell(SERVER_ERROR), code=500)
+
+    def _not_found(self):
+        return self._send(page_shell("<div class='empty'><b>Not found.</b></div>"), code=404)
 
     def palette(self, q):
         user_id = _uid()
@@ -3083,17 +3236,15 @@ class Handler(BaseHTTPRequestHandler):
         if not path:
             return self._send(page_shell("<div class='empty'><b>No recording is archived for this meeting yet.</b></div>"), code=404)
         size = os.path.getsize(path)
-        ctype = "audio/mpeg" if path.endswith((".mp3", ".m4a", ".aac", ".opus")) else "audio/wav" if path.endswith(".wav") else "video/mp4"
-        start, end, code = 0, size - 1, 200
-        rng = self.headers.get("Range")
-        if rng and rng.startswith("bytes="):
-            try:
-                a, b = rng[6:].split("-")
-                start = int(a) if a else 0
-                end = int(b) if b else size - 1
-                code = 206
-            except ValueError:
-                start, end, code = 0, size - 1, 200
+        ctype = AUDIO_TYPES.get(os.path.splitext(path)[1].lower(), "video/mp4")
+        span = parse_range(self.headers.get("Range"), size)
+        if span == "unsatisfiable":
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        start, end, code = (0, size - 1, 200) if span is None else (span[0], span[1], 206)
         length = end - start + 1
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -3151,9 +3302,31 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionResetError, BrokenPipeError):
             pass
 
+    def _same_origin(self):
+        """Refuse a POST that a browser sent from another site. Browsers send
+        Origin (or at least Referer) on a POST; clients that send neither,
+        like curl and the test suites, are allowed."""
+        host = (self.headers.get("Host") or "").lower()
+        origin = self.headers.get("Origin")
+        if origin:
+            return origin != "null" and urlparse(origin).netloc.lower() == host
+        referer = self.headers.get("Referer")
+        if referer:
+            return urlparse(referer).netloc.lower() == host
+        return True
+
+    def _content_length(self, limit):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > limit:
+            raise BodyTooLarge()
+        return length
+
     def _read_post(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        return parse_qs(self.rfile.read(length).decode())
+        length = self._content_length(MAX_FORM_BYTES)
+        return parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
 
     def _cookie_token(self):
         for part in (self.headers.get("Cookie") or "").split(";"):
@@ -3183,23 +3356,41 @@ class Handler(BaseHTTPRequestHandler):
         store.CURRENT_USER.set(None)
         self._redirect("/login", clear=True)
 
-    def _read_raw(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length < 0 or length > uploadutil.MAX_UPLOAD_BYTES + 256 * 1024:
-            raise ValueError("file is larger than 1 GB")
-        return self.rfile.read(length)
+    def _is_local(self):
+        return self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
     def _post_login(self):
         form = self._read_post()
         email = (form.get("email") or [""])[0]
         password = (form.get("password") or [""])[0]
         nxt = safe_next((form.get("next") or ["/"])[0])
+        ip = self.client_address[0]
+        wait = login_wait(ip)
+        if wait:
+            return self._send(page_auth(
+                "login", f"Too many wrong passwords. Try again in {wait} minute{'s' if wait != 1 else ''}.", nxt),
+                code=429)
         user = store.authenticate(email, password)
         if not user:
+            login_failed(ip)
             return self._send(page_auth("login", "That email or password is wrong.", nxt))
+        if password in store.WEAK_PASSWORDS:
+            if not self._is_local():
+                login_failed(ip)
+                return self._send(page_auth(
+                    "login", "This account still has its starter password. Sign in on the Huddle "
+                    "computer and set a new one in Settings.", nxt), code=403)
+            nxt = "/settings?weak=1#account"
+        login_ok(ip)
         self._redirect(nxt, cookie=store.create_session(user["id"]))
 
+    def _signup_open(self):
+        return self._is_local() or env("HUDDLE_OPEN_SIGNUP", "0") == "1"
+
     def _post_register(self):
+        if not self._signup_open():
+            return self._send(page_auth("login", "New accounts can only be created on the Huddle computer.",
+                                    signup=False), code=403)
         form = self._read_post()
         try:
             user_id = store.create_user((form.get("name") or [""])[0],
@@ -3210,17 +3401,33 @@ class Handler(BaseHTTPRequestHandler):
         self._redirect("/", cookie=store.create_session(user_id))
 
     def _post_upload(self):
+        inbox = WATCHER.user_inbox(store.uid())
+        tmp = None
         try:
-            filename, data = uploadutil.parse_file_upload(self._read_raw(), self.headers.get("Content-Type"))
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length > uploadutil.MAX_UPLOAD_BYTES + 256 * 1024:
+                self.close_connection = True
+            # Spooled beside the Inbox, not in it, so the watcher never sees a half-written file.
+            filename, tmp = uploadutil.save_file_upload(
+                self.rfile, length, self.headers.get("Content-Type"),
+                os.path.join(os.path.dirname(inbox), "incoming"))
             safe = _safe_filename(filename)
             if not transcribe.is_audio(safe):
                 raise ValueError("that file type is not a recording Huddle can transcribe")
-            dest = Watcher.unique(WATCHER.user_inbox(store.uid()), safe)
-            with open(dest, "wb") as f:
-                f.write(data)
+            dest = Watcher.unique(inbox, safe)
+            size = os.path.getsize(tmp)
+            shutil.move(tmp, dest)
+            tmp = None
         except ValueError as exc:
+            self.close_connection = True
             return self._send(page_shell(f"<div class='notice'>{esc(exc)}</div>"), code=400)
-        log.info("upload stored for user %s (%s bytes)", store.uid(), len(data))
+        finally:
+            if tmp and os.path.exists(tmp):
+                os.remove(tmp)
+        log.info("upload stored for user %s (%s bytes)", store.uid(), size)
         return self._redirect("/?uploaded=1")
 
     def do_POST(self):
@@ -3228,6 +3435,12 @@ class Handler(BaseHTTPRequestHandler):
         parts = path.strip("/").split("/")
         user = self._attach_user()
         try:
+            if not self._same_origin():
+                return self._send("cross-site request refused", code=403, ctype="text/plain")
+            if len(parts) >= 2 and parts[0] in ("action", "meeting", "series") and parse_id(parts[1]) is None:
+                return self._not_found()
+            if len(parts) >= 4 and parts[0] == "meeting" and parts[2] == "series" and parse_id(parts[3]) is None:
+                return self._not_found()
             if path == "/login":
                 return self._post_login()
             if path == "/register":
@@ -3238,6 +3451,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._redirect("/login")
             if path == "/upload":
                 return self._post_upload()
+            if path == "/account/password":
+                form = self._read_post()
+                current = (form.get("current") or [""])[0]
+                if not store.authenticate((store.user_by_id(store.uid()) or {}).get("email"), current):
+                    return self._redirect("/settings?pw=wrong#account")
+                try:
+                    store.set_password(store.uid(), (form.get("new") or [""])[0])
+                except ValueError:
+                    return self._redirect("/settings?pw=short#account")
+                return self._redirect("/settings?pw=saved#account")
             if path == "/digest":
                 if store.uid() != store.owner_id():
                     return self._redirect("/tasks")
@@ -3287,6 +3510,15 @@ class Handler(BaseHTTPRequestHandler):
                 if not row:
                     return self._send("no", code=404, ctype="text/plain")
                 store.run("update action_items set done = 1 - done where id=?", (int(parts[1]),))
+                WATCHER.rewrite_markdown(row["meeting_id"])
+                return self._send("ok", ctype="text/plain")
+            if len(parts) == 3 and parts[0] == "action" and parts[2] == "done":
+                row = store.one(
+                    "select a.meeting_id from action_items a join meetings m on m.id=a.meeting_id"
+                    " where a.id=? and m.user_id=?", (int(parts[1]), store.uid()))
+                if not row:
+                    return self._send("no", code=404, ctype="text/plain")
+                store.run("update action_items set done=1 where id=?", (int(parts[1]),))
                 WATCHER.rewrite_markdown(row["meeting_id"])
                 return self._send("ok", ctype="text/plain")
             if len(parts) == 3 and parts[0] == "action" and parts[2] == "due" and parts[1].isdigit():
@@ -3356,6 +3588,7 @@ class Handler(BaseHTTPRequestHandler):
                                   (json.dumps(sugs, ensure_ascii=False), mid))
                         store.log_event(mid, f"Applied suggestion: {speaker} is {name}")
                         WATCHER.rewrite_markdown(mid)
+                        retrieval.refresh(mid)
                     return self._redirect(f"/meeting/{mid}")
                 if parts[2] == "rebrief":
                     form = self._read_post()
@@ -3450,9 +3683,14 @@ class Handler(BaseHTTPRequestHandler):
                     WATCHER.retry(mid)
                     return self._redirect(f"/meeting/{mid}")
             return self._redirect("/")
-        except Exception as exc:  # noqa: BLE001
+        except NotFound as nf:
+            return self._send(nf.page, code=404)
+        except BodyTooLarge:
+            self.close_connection = True
+            return self._send("request body is too large", code=413, ctype="text/plain")
+        except Exception:  # noqa: BLE001
             log.exception("post failed: %s", path)
-            return self._send(page_shell(f"<div class='notice'>Something broke: {esc(exc)}</div>"), code=500)
+            return self._send(page_shell(SERVER_ERROR), code=500)
 
 
 def main():
@@ -3461,6 +3699,18 @@ def main():
     store.fts_rebuild()
     retrieval.start_background_index()
     WATCHER.ensure_folders()
+    # A restart interrupts a meeting mid-pipeline. Mark it honestly, then try
+    # to put its original back in the Inbox so it resumes without a click.
+    # Queued rows are left alone: their file is still waiting in the Inbox.
+    stuck = store.all_rows("select id from meetings where status='working'")
+    if stuck:
+        store.run("update meetings set status='error', error='Interrupted by a restart'"
+                  " where status='working'")
+        for row in stuck:
+            try:
+                WATCHER.retry(row["id"])
+            except Exception:  # noqa: BLE001
+                log.exception("could not re-queue meeting %s after restart", row["id"])
     WATCHER.start()
     digest_path = os.path.join(WATCHER.out_dir, f"digest-{time.strftime('%Y-%m-%d')}.md")
     try:
@@ -3468,11 +3718,9 @@ def main():
             WATCHER.write_digest(force=True)
     except OSError:
         pass
-    # Any meetings stuck "working" from a previous run are marked so the UI is honest.
-    store.run("update meetings set status='error', error='Interrupted by a restart' where status in ('queued','working')")
-    server = ThreadingHTTPServer((env("HUDDLE_BIND", "0.0.0.0"), port), Handler)
-    log.info("Huddle listening on http://%s:%d — watching %s",
-             env("HUDDLE_BIND", "0.0.0.0"), port, WATCHER.watch_dir)
+    bind = env("HUDDLE_BIND", "127.0.0.1")
+    server = ThreadingHTTPServer((bind, port), Handler)
+    log.info("Huddle listening on http://%s:%d — watching %s", bind, port, WATCHER.watch_dir)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

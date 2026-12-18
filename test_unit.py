@@ -11,6 +11,9 @@ import tempfile
 tmpdir = tempfile.mkdtemp(prefix="huddle-unit-")
 os.environ["HUDDLE_WATCH_DIR"] = os.path.join(tmpdir, "Inbox")
 os.environ["HUDDLE_OUT_DIR"] = tmpdir
+os.environ["HUDDLE_OWNER_EMAIL"] = "owner@test.local"
+os.environ["HUDDLE_OWNER_NAME"] = "Test Owner"
+os.environ["HUDDLE_OWNER_PASSWORD"] = "test-password-123"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import database as store  # noqa: E402
@@ -146,8 +149,12 @@ check("short ambiguous title is not linked", server._lookup_title(
     "Hiring", {"hiring, indigo replacement": 6, "sow hiring": 2}) is None)
 
 # ---- ownership, due buckets, series, follow-ups, Ask history ----
-check("my task is mine", server.is_mine("Prateek") and server.is_mine("Prateek Dwivedi"))
+check("my task is mine", server.is_mine("Test Owner") and server.is_mine("Test"))
+check("initial counts as me", server.is_mine("Test D."))
+check("a different surname is not me", not server.is_mine("Test Person"))
 check("someone else's task is not mine", not server.is_mine("Matt B"))
+check("range suffix", server.parse_range("bytes=-10", 100) == (90, 99))
+check("range past end is 416", server.parse_range("bytes=200-", 100) == "unsatisfiable")
 check("speaker label is not a person", not server.is_person_name("Speaker 3"))
 check("team is not a person", not server.is_person_name("SOW team"))
 check("joint name is not a person", not server.is_person_name("Rajesh/Petit"))
@@ -179,6 +186,15 @@ check("ask history deduplicates", store.recent_questions().count("Where did we l
 store.save_followup(amid, "Subject: Test", "key1")
 check("follow-up draft saves", store.get_followup(amid)["text"] == "Subject: Test")
 check("timestamp parser", server._ts_seconds("00:40:20") == 2420)
+
+hmid = store.create_meeting("quote-folder", "quote.wav")
+store.run("update meetings set status='done' where id=?", (hmid,))
+store.run("insert into transcript_lines (meeting_id, position, start, end, speaker, text)"
+          " values (?,?,?,?,?,?)", (hmid, 0, 1, 2, "Speaker 3", "Joel is on the call."))
+store.run("insert into transcript_lines (meeting_id, position, start, end, speaker, text)"
+          " values (?,?,?,?,?,?)", (hmid, 1, 10, 12, "Speaker 1", "So that's really it, Joe."))
+quote = server.heard_quote(hmid, "Speaker 3", "Joe")
+check("speaker evidence ignores Joel", quote is not None and "Joe." in quote[0] and quote[1] == 10.0)
 
 # ---- unpolish keeps the search index fresh ----
 import polish  # noqa: E402
@@ -214,10 +230,13 @@ check("minutes format", server.fmt_minutes(3900) == "1h 05m")
 check("escapes html", server.esc("<b>&") == "&lt;b&gt;&amp;")
 
 # ---- accounts ----
-owner = store.user_by_email(store.OWNER_EMAIL)
-check("owner account is created", owner and owner["name"] == store.OWNER_NAME and owner["email"] == store.OWNER_EMAIL)
-check("owner password is accepted once", store.authenticate(store.OWNER_EMAIL, "default")["id"] == owner["id"])
-check("wrong password is refused", store.authenticate(store.OWNER_EMAIL, "nope") is None)
+owner_email = os.environ["HUDDLE_OWNER_EMAIL"]
+owner_name = os.environ["HUDDLE_OWNER_NAME"]
+owner = store.user_by_email(owner_email)
+check("owner account is created", owner and owner["name"] == owner_name and owner["email"] == owner_email)
+check("owner password is accepted once", store.authenticate(owner_email, "test-password-123")["id"] == owner["id"])
+check("wrong password is refused", store.authenticate(owner_email, "nope") is None)
+check("weak password is flagged", store.uses_weak_password(owner["id"]) is False)
 before = store.one("select password_hash from users where id=?", (owner["id"],))["password_hash"]
 store.ensure_owner()
 after = store.one("select password_hash from users where id=?", (owner["id"],))["password_hash"]
@@ -271,6 +290,18 @@ sample = watch.digest_markdown("2026-11-29", [
 check("digest uses the headline", "A one-line outcome." in sample and "x" * 50 not in sample)
 check("digest lists this week's task only", "Send the brief" in sample and "Old task" not in sample)
 check("digest counts older tasks", "1 older open item" in sample)
+
+# Person page with due dates (regression for KeyError: 'overdue')
+store.CURRENT_USER.set(owner["id"])
+pm_id = store.create_meeting("person-due", "person.mp3")
+store.run("update meetings set status='done', title='Sync with Alex' where id=?", (pm_id,))
+store.run("insert into transcript_lines (meeting_id, position, start, end, speaker, text) values (?,0,0,10,'Alex','Hi')", (pm_id,))
+store.run("insert into action_items (meeting_id, position, task, owner, due, done) values (?,0,'Overdue item','Alex','2020-01-01',0)", (pm_id,))
+store.run("insert into action_items (meeting_id, position, task, owner, due, done) values (?,1,'Future item','Alex','2099-01-01',0)", (pm_id,))
+pdata = server.person_data("Alex", owner["id"])
+check("person_data marks overdue items", pdata["owed"][0]["overdue"] is True and pdata["owed"][1]["overdue"] is False)
+phtml = server.page_person("Alex")
+check("page_person renders due chips without error", "Overdue item" in phtml and "chip bad" in phtml and "Future item" in phtml)
 
 print(f"\n=== {len(PASS)} passed, {len(FAIL)} failed ===")
 sys.exit(1 if FAIL else 0)

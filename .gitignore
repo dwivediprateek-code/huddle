@@ -6,3 +6,4 @@ models/
 __pycache__/
 logs/
 .env
+owner-password.txt

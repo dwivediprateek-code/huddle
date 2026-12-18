@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-12 — Security and reliability pass
+
+- **Owner account no longer uses a hard-coded password.** A fresh install takes `HUDDLE_OWNER_PASSWORD` or writes a random one to `owner-password.txt`. The starter password is refused from other machines; local sign-in sends you to Settings to change it. Sign-up is local-only unless `HUDDLE_OPEN_SIGNUP=1`, and repeated wrong passwords are throttled.
+- **The app binds to `127.0.0.1` by default.** This install sets `HUDDLE_BIND=0.0.0.0` explicitly so the phone can still reach it; a new password is required before network sign-in.
+- **XSS fixed:** `/person/<img onerror=…>` and the shared empty-state titles are escaped; bad names return 404.
+- **Recording seeking:** proper 416 for unsatisfiable ranges, suffix ranges, and correct MIME types.
+- **Restarts recover meetings** instead of failing them permanently, and a retry reuses its queued row instead of creating a duplicate.
+- **Bad URLs return 404**, form bodies are capped at 1 MB, POSTs are same-origin checked, and GET no longer signs anyone out.
+- **Speaker evidence** uses a word boundary ("Joel" is not evidence for "Joe"), and only an exact name or a single initial counts as "you" (not "Prateek Rao").
+- **Today's Mark done is idempotent** (double-click cannot undo it) and Snooze keeps its confirmation visible.
+- Ask learns a name when a speaker suggestion is applied; topic copy in Settings no longer refers to the old home widget.
+
 ## 2026-12-11 — Identity pass: speaker ribbon, highlighter, reading type
 
 - **Fixes:** meeting tabs are styled text tabs; Today's broken waveform is replaced; the top bar is gone (search and theme live in the rail, sign out in Settings); no uppercase labels anywhere; empty panels are hidden.

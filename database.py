@@ -14,9 +14,8 @@ import time
 _LOCAL = threading.local()
 CURRENT_USER = contextvars.ContextVar("huddle_uid", default=None)
 
-OWNER_EMAIL = "dwivedi.prateek@gmail.com"
-OWNER_NAME = "Prateek Dwivedi"
-OWNER_PASSWORD = "default"
+# Starter passwords that must never work from another machine.
+WEAK_PASSWORDS = ("default",)
 _PBKDF2_ROUNDS = 200_000
 GLOBAL_SETTINGS = {"queue_paused"}
 _OWNER_ID = None
@@ -305,17 +304,40 @@ def _migrate_settings(conn):
     conn.execute("drop table settings_old")
 
 
+def owner_email():
+    return os.environ.get("HUDDLE_OWNER_EMAIL", "").strip().lower()
+
+
+def _find_owner():
+    """The configured owner email, else the first account ever made."""
+    row = one("select id from users where lower(email)=lower(?)", (owner_email(),)) if owner_email() else None
+    return row or one("select id from users order by id limit 1")
+
+
 def ensure_owner():
-    """Create Prateek's account once. Existing password is left alone."""
+    """Create the owner account once, from HUDDLE_OWNER_* in .env.
+
+    With no HUDDLE_OWNER_PASSWORD a random one is generated and written to
+    owner-password.txt (readable by this user only). Existing passwords are
+    left alone."""
     global _OWNER_ID
-    row = one("select id from users where lower(email)=lower(?)", (OWNER_EMAIL,))
+    row = _find_owner()
     if row:
         _OWNER_ID = row["id"]
         _claim_legacy_settings(_OWNER_ID)
         return _OWNER_ID
+    email = owner_email() or "owner@localhost"
+    name = os.environ.get("HUDDLE_OWNER_NAME", "").strip() or "Owner"
+    password = os.environ.get("HUDDLE_OWNER_PASSWORD", "")
+    if not password or password in WEAK_PASSWORDS:
+        password = secrets.token_urlsafe(12)
+        path = os.path.join(os.path.dirname(db_path()), "owner-password.txt")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(f"{email}\n{password}\n")
     _OWNER_ID = run(
         "insert into users (name, email, password_hash, created) values (?,?,?,datetime('now','localtime'))",
-        (OWNER_NAME, OWNER_EMAIL, hash_password(OWNER_PASSWORD)))
+        (name, email, hash_password(password)))
     _claim_legacy_settings(_OWNER_ID)
     return _OWNER_ID
 
@@ -338,7 +360,7 @@ def owner_id():
     global _OWNER_ID
     if _OWNER_ID:
         return _OWNER_ID
-    row = one("select id from users where lower(email)=lower(?)", (OWNER_EMAIL,))
+    row = _find_owner()
     if not row:
         return ensure_owner()
     _OWNER_ID = row["id"]
@@ -367,6 +389,29 @@ def create_user(name, email, password):
     return run(
         "insert into users (name, email, password_hash, created) values (?,?,?,datetime('now','localtime'))",
         (name, email, hash_password(password)))
+
+
+def uses_weak_password(user_id):
+    row = one("select password_hash from users where id=?", (user_id,))
+    return bool(row) and any(verify_password(p, row["password_hash"]) for p in WEAK_PASSWORDS)
+
+
+def set_password(user_id, password):
+    if len(password or "") < 8:
+        raise ValueError("use at least 8 characters")
+    if password in WEAK_PASSWORDS:
+        raise ValueError("pick a password nobody could guess")
+    run("update users set password_hash=? where id=?", (hash_password(password), user_id))
+    # The starter-password file has served its purpose; do not leave it behind.
+    path = os.path.join(os.path.dirname(db_path()), "owner-password.txt")
+    try:
+        email = (user_by_id(user_id) or {}).get("email") or ""
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        if email and email.lower() in text.lower():
+            os.remove(path)
+    except OSError:
+        pass
 
 
 def authenticate(email, password):
